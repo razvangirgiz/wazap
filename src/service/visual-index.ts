@@ -1,0 +1,548 @@
+/**
+ * Opt-in background visual image indexing and `search_by_image` execution for
+ * one account (WAZAP_VISUAL_INDEX=local).
+ *
+ * Indexes kept image originals (and preview-only images until an original is
+ * kept or opened via `get_media`) in batches of 32 through the shared local
+ * `vision-embed` binary. Off by default, and never downloads media on its own.
+ */
+import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { AccountPaths, Config } from "../config.js";
+import type { AccountDb, StoredMessage, VisualEntryInput, VisualSourceKind } from "../db/index.js";
+import { WazapError } from "../errors.js";
+import { STATUS_JID } from "../ids.js";
+import { log, logError } from "../logger.js";
+import { normalizeTag, withoutPrivateQuote } from "../private-contacts.js";
+import {
+  extractVisualBuffer,
+  visualAvailable,
+  type VisualBackendInfo,
+  type VisualBatchRunner,
+  type VisualExtract,
+  type VisualInfoRunner,
+  type VisualQueryRunner,
+  type VisualSearchMode,
+} from "../visual.js";
+import type {
+  Synced,
+  VisualHit,
+  VisualSearchAnswer,
+  VisualSearchOptions,
+  VisualStatus,
+} from "../wa-types.js";
+import type { AccountIdentity } from "./identity.js";
+import { CONTEXT_SHOWN, contextRows, renderContexts } from "./search-context.js";
+import { pageLimit } from "./util.js";
+import type { MessageViews } from "./views.js";
+
+const KEPT_NAME = /^\d+-[0-9a-f]{8}\.[a-z0-9]{1,16}$/i;
+const PREVIEW_NAME = /^[A-Za-z0-9_.@+-]{3,240}$/;
+const VISUAL_BATCH = 32;
+const STOP_WAIT_MS = 3_000;
+const DEFAULT_PACE_MS = 50;
+const STATUS_CACHE_TTL_MS = 10_000;
+const MAX_VISUAL_LIMIT = 30;
+const MAX_QUERY_FILE_BYTES = 25 * 1024 * 1024;
+
+export interface VisualHost {
+  db(): AccountDb;
+  readyDb(): AccountDb | null;
+  stopped(): boolean;
+  guarded<T>(work: () => Promise<T>): Promise<T>;
+  ensureConnected(): void;
+  waitForSync(): Promise<void>;
+  synced<T>(data: T): Synced<T>;
+  infoRunner(): VisualInfoRunner;
+  queryRunner(): VisualQueryRunner;
+  batchRunner(): VisualBatchRunner;
+  customRunner(): boolean;
+}
+
+function isAborted(err: unknown): boolean {
+  return err instanceof Error && (err.name === "AbortError" || (err as NodeJS.ErrnoException).code === "ABORT_ERR");
+}
+
+function sourceHashOf(kind: VisualSourceKind, filePath: string, size: number): string {
+  return createHash("sha256").update(`${kind}|${basename(filePath)}|${size}`).digest("hex").slice(0, 16);
+}
+
+interface QueuedVisual {
+  sid: string;
+  kind: "original" | "preview";
+  path: string;
+}
+
+export class AccountVisualIndex {
+  private readonly queue: QueuedVisual[] = [];
+  private readonly queued = new Set<string>();
+  private worker: Promise<void> | null = null;
+  private backlogPending = false;
+  private stopping = false;
+  private warnedMissing = false;
+  private activeAbort: AbortController | null = null;
+  private activeModel: string | null = null;
+  private cachedStats: { at: number; status: VisualStatus } | null = null;
+  /** Delay between batches so visual indexing stays polite on CPU; tests set 0. */
+  paceMs = DEFAULT_PACE_MS;
+
+  constructor(
+    private readonly host: VisualHost,
+    private readonly identity: AccountIdentity,
+    private readonly views: MessageViews,
+    private readonly config: Config,
+    private readonly paths: AccountPaths
+  ) {}
+
+  get enabled(): boolean {
+    return this.config.visualIndex === "local" && this.config.command === "serve" && this.config.persistHistory;
+  }
+
+  private available(): boolean {
+    if (!this.enabled || this.stopping || this.host.stopped()) return false;
+    if (this.host.customRunner()) return true;
+    if (visualAvailable(this.config.dataDir)) return true;
+    if (!this.warnedMissing) {
+      this.warnedMissing = true;
+      log("visual: WAZAP_VISUAL_INDEX=local is set but vision-embed was not found (install to ~/.local/bin/vision-embed or set VISION_EMBED_BIN)");
+    }
+    return false;
+  }
+
+  private located(kind: "original" | "preview", storedPath: string): string | null {
+    const name = basename(storedPath);
+    if (kind === "original") return KEPT_NAME.test(name) ? join(this.paths.keptDir, name) : null;
+    return PREVIEW_NAME.test(name) ? join(this.paths.previewsDir, name) : null;
+  }
+
+  private async resolveModel(signal?: AbortSignal): Promise<string | null> {
+    if (this.activeModel !== null) return this.activeModel;
+    try {
+      const info: VisualBackendInfo = await this.host.infoRunner()(signal);
+      this.activeModel = info.model;
+      return info.model;
+    } catch (err) {
+      if (!isAborted(err)) logError("visual", err);
+      return null;
+    }
+  }
+
+  /** Called once after storage and kept-media boot: schedules backlog visual indexing, newest first. */
+  boot(): void {
+    if (!this.available()) return;
+    this.backlogPending = true;
+    this.kick();
+  }
+
+  /** A kept image original was just stored: enqueue it ahead of older backlog items. */
+  noteKept(sid: string, path: string): void {
+    if (!this.available() || this.queued.has(sid)) return;
+    this.queued.add(sid);
+    this.queue.unshift({ sid, kind: "original", path });
+    this.kick();
+  }
+
+  /** An image was opened on demand (get_media): index it visually if not yet indexed as original/opened. */
+  noteOpened(sid: string, buffer: Buffer, mime: string): void {
+    if (!this.available() || !/^image\//i.test(mime) || /^image\/svg/i.test(mime)) return;
+    void (async () => {
+      const abort = new AbortController();
+      try {
+        const model = await this.resolveModel(abort.signal);
+        if (model === null || this.stopping || this.host.stopped()) return;
+        const db = this.host.readyDb();
+        if (db === null || !db.isOpen) return;
+        if (db.visual.has(sid, model, "opened")) return;
+        const extracted = await extractVisualBuffer(buffer, mime, this.host.queryRunner(), abort.signal);
+        if (this.stopping || this.host.stopped()) return;
+        const liveDb = this.host.readyDb();
+        if (liveDb === null || !liveDb.isOpen) return;
+        const hash = createHash("sha256").update(buffer).digest("hex").slice(0, 16);
+        if (extracted.ok && extracted.fullVec !== undefined && extracted.dims !== undefined && extracted.dims > 0) {
+          liveDb.visual.put({
+            sid,
+            model: extracted.model ?? model,
+            sourceKind: "opened",
+            sourceHash: hash,
+            dhash: extracted.dhash ?? "",
+            dims: extracted.dims,
+            fullVec: extracted.fullVec,
+            animalVec: extracted.animalVec ?? null,
+          });
+          this.cachedStats = null;
+        }
+      } catch (err) {
+        if (!isAborted(err)) logError("visual", err);
+      }
+    })();
+  }
+
+  status(): VisualStatus {
+    const now = Date.now();
+    if (this.cachedStats !== null && now - this.cachedStats.at < STATUS_CACHE_TTL_MS) {
+      return this.cachedStats.status;
+    }
+    const db = this.host.readyDb();
+    const counts = db !== null && db.isOpen ? db.visual.stats(this.activeModel ?? undefined) : null;
+    const ready = this.host.customRunner() || visualAvailable(this.config.dataDir);
+    const enabled = this.config.visualIndex === "local";
+    const state: VisualStatus["state"] = !enabled
+      ? "off"
+      : !ready
+        ? "unavailable"
+        : (counts?.pending ?? 0) > 0
+          ? "indexing"
+          : "ready";
+    const status: VisualStatus = {
+      enabled,
+      state,
+      ...(this.activeModel !== null ? { model: this.activeModel } : counts?.model ? { model: counts.model } : {}),
+      indexed: counts?.indexed ?? 0,
+      pending: counts?.pending ?? 0,
+      total_local_images: counts?.totalLocalImages ?? 0,
+    };
+    this.cachedStats = { at: now, status };
+    return status;
+  }
+
+  /**
+   * Searches this account's visually indexed images against a local file or
+   * inline image buffer, applying standard `#private`, `#no-catchup`, chat,
+   * sender, tag, and date filters plus nearby source contexts.
+   */
+  searchByImage(
+    query: { filePath?: string; buffer?: Buffer; mime?: string },
+    mode: VisualSearchMode,
+    chatId: string | undefined,
+    limit: number,
+    opts: VisualSearchOptions = {}
+  ): Promise<Synced<VisualSearchAnswer>> {
+    return this.host.guarded(async () => {
+      this.host.ensureConnected();
+      await this.host.waitForSync();
+      const boundedLimit = Math.min(MAX_VISUAL_LIMIT, pageLimit(limit));
+
+      let extracted: VisualExtract;
+      try {
+        if (query.buffer !== undefined) {
+          extracted = await extractVisualBuffer(
+            query.buffer,
+            query.mime ?? "image/jpeg",
+            this.host.queryRunner(),
+            opts.signal
+          );
+        } else if (query.filePath !== undefined) {
+          const info = await stat(query.filePath).catch((err: unknown) => {
+            throw new WazapError(
+              "INVALID_ID",
+              `Cannot read query image (${err instanceof Error ? err.message : "missing file"}).`,
+              "Pass a readable absolute path to an image file, or pass data_base64"
+            );
+          });
+          if (info.isDirectory()) {
+            throw new WazapError("INVALID_ID", "file_path points to a directory, not an image.", "Pass a path to an image file");
+          }
+          if (info.size === 0) {
+            throw new WazapError("INVALID_ID", "Query image file is empty.", "Pass a valid image file");
+          }
+          if (info.size > MAX_QUERY_FILE_BYTES) {
+            throw new WazapError("FILE_TOO_LARGE", "Query image exceeds 25 MB.", "Resize the query image and try again");
+          }
+          extracted = await this.host.queryRunner()(query.filePath, opts.signal);
+        } else {
+          throw new WazapError("INVALID_ID", "Pass either file_path or data_base64.", "Provide one query image");
+        }
+      } catch (err) {
+        if (err instanceof WazapError) throw err;
+        throw new WazapError(
+          "SERVICE_ERROR",
+          `Visual extractor failed: ${err instanceof Error ? err.message : String(err)}`,
+          "Ensure vision-embed is installed (~/.local/bin/vision-embed) and the file is a valid image"
+        );
+      }
+
+      if (!extracted.ok || extracted.fullVec === undefined || extracted.model === undefined) {
+        throw new WazapError(
+          "INVALID_ID",
+          `Could not analyze query image: ${extracted.error ?? "unsupported or corrupt image"}.`,
+          "Pass a valid JPEG, PNG, WebP, HEIC or GIF image"
+        );
+      }
+      this.activeModel = extracted.model;
+
+      const scope = chatId === undefined ? undefined : this.identity.resolveId(chatId);
+      const scopes =
+        opts.chatIds !== undefined && opts.chatIds.length > 0
+          ? opts.chatIds.map((id) => this.identity.resolveId(id))
+          : undefined;
+      const scoped = scope !== undefined || scopes !== undefined;
+      const from = this.identity.senderFilter(opts.from);
+      const people = !scoped ? this.identity.privateScope(opts.private) : null;
+      const author = people !== null && from !== undefined && people.names(from) ? from : undefined;
+      const broad = !scoped && from === undefined && opts.tag === undefined;
+      const noCatchup = broad ? this.identity.noCatchupScope(opts.noCatchup, "") : null;
+
+      const db = this.host.db();
+      const stats = db.visual.stats(extracted.model);
+      const widen = (people !== null && author === undefined) || noCatchup !== null;
+      const rawHits = db.visual.search({
+        model: extracted.model,
+        mode,
+        dhash: extracted.dhash ?? "",
+        ...(extracted.dhashRot === undefined ? {} : { dhashRot: extracted.dhashRot }),
+        fullVec: extracted.fullVec,
+        ...(extracted.animalVec === undefined ? {} : { animalVec: extracted.animalVec }),
+        limit: widen ? Math.min(60, boundedLimit * 3) : boundedLimit,
+        ...(scopes !== undefined ? { chats: scopes } : scope === undefined ? {} : { chat: scope }),
+        ...(from === undefined ? {} : { from }),
+        ...(opts.tag === undefined ? {} : { tag: normalizeTag(opts.tag) }),
+        ...(opts.sinceMs === undefined ? {} : { since: opts.sinceMs }),
+        ...(opts.untilMs === undefined ? {} : { until: opts.untilMs }),
+      });
+
+      const kept: typeof rawHits = [];
+      let privateOmitted = 0;
+      let noCatchupOmitted = 0;
+      const noCatchupChatIds = new Set<number>();
+
+      for (const hit of rawHits) {
+        if (hit.message.chatJid === STATUS_JID) continue;
+        if (people !== null && author === undefined && people.message(hit.message)) {
+          privateOmitted++;
+          continue;
+        }
+        if (noCatchup !== null && noCatchup.chatIds.has(hit.message.chatId)) {
+          noCatchupOmitted++;
+          noCatchupChatIds.add(hit.message.chatId);
+          continue;
+        }
+        kept.push(hit);
+        if (kept.length >= boundedLimit) break;
+      }
+
+      const noCatchupNames =
+        noCatchupOmitted > 0 && noCatchup !== null
+          ? noCatchup.namesFor(noCatchupChatIds, people === null ? undefined : (jid) => people.names(jid))
+          : [];
+
+      const renderedViews = this.views
+        .viewsOfStored(kept.map((hit) => hit.message))
+        .map((view) => (people !== null && author === undefined ? withoutPrivateQuote(view, people, author) : view));
+      const messages: VisualHit[] = kept.map((hit, i) => ({
+        message: renderedViews[i]!,
+        match_kind: hit.matchKind,
+        score: hit.score,
+        full_similarity: hit.fullSimilarity,
+        ...(hit.animalSimilarity === undefined ? {} : { animal_similarity: hit.animalSimilarity }),
+        hamming: hit.hamming,
+        source_kind: hit.sourceKind,
+      }));
+
+      let contexts = undefined;
+      if (opts.includeContext !== false && kept.length > 0) {
+        const topStored: StoredMessage[] = kept.slice(0, CONTEXT_SHOWN).map((h) => h.message);
+        const rows = new Map<number, StoredMessage[]>(
+          topStored.map((m) => [m.id, contextRows(db, m, opts, people, author)])
+        );
+        contexts = renderContexts(topStored, rows, this.views, people, author);
+      }
+
+      const indexState: VisualStatus["state"] =
+        this.config.visualIndex !== "local"
+          ? "off"
+          : stats.pending > 0
+            ? "indexing"
+            : "ready";
+
+      return this.host.synced<VisualSearchAnswer>({
+        mode,
+        hits: messages,
+        ...(contexts === undefined || contexts.length === 0 ? {} : { contexts }),
+        ...(extracted.animalLabel === undefined ? {} : { query_animal: extracted.animalLabel }),
+        index: {
+          enabled: this.config.visualIndex === "local",
+          state: indexState,
+          model: extracted.model,
+          indexed: stats.indexed,
+          pending: stats.pending,
+          total_local_images: stats.totalLocalImages,
+        },
+        ...(privateOmitted === 0 ? {} : { privateOmitted }),
+        ...(noCatchupOmitted === 0 ? {} : { noCatchupOmitted }),
+        ...(noCatchupNames === undefined || noCatchupNames.length === 0 ? {} : { noCatchupNames }),
+      });
+    });
+  }
+
+  private kick(): void {
+    if (this.worker !== null || this.stopping || this.host.stopped()) return;
+    this.worker = this.drain()
+      .catch((err: unknown) => logError("visual", err))
+      .finally(() => {
+        this.worker = null;
+        if (!this.stopping && !this.host.stopped() && (this.queue.length > 0 || this.backlogPending)) {
+          this.kick();
+        }
+      });
+  }
+
+  private async drain(): Promise<void> {
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    try {
+      const model = await this.resolveModel(abort.signal);
+      if (model === null) {
+        this.backlogPending = false;
+        return;
+      }
+      let cursor: number | undefined;
+      for (;;) {
+        if (this.stopping || this.host.stopped()) return;
+        if (this.queue.length > 0) {
+          const batch = this.queue.splice(0, 16);
+          for (const item of batch) this.queued.delete(item.sid);
+          await this.indexBatch(model, batch, abort.signal);
+          if (this.paceMs > 0 && !this.stopping) await sleep(this.paceMs);
+          continue;
+        }
+        if (!this.backlogPending) return;
+        const db = this.host.readyDb();
+        if (db === null || !db.isOpen) {
+          this.backlogPending = false;
+          return;
+        }
+        const page = db.visual.pendingImages(model, VISUAL_BATCH, cursor);
+        if (page.length === 0) {
+          this.backlogPending = false;
+          return;
+        }
+        await this.indexBatch(model, page, abort.signal);
+        cursor = page[page.length - 1]!.id;
+        if (page.length < VISUAL_BATCH) {
+          this.backlogPending = false;
+          return;
+        }
+        if (this.paceMs > 0 && !this.stopping) await sleep(this.paceMs);
+      }
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = null;
+    }
+  }
+
+  private async indexBatch(model: string, items: readonly QueuedVisual[], signal: AbortSignal): Promise<void> {
+    if (items.length === 0 || this.stopping || this.host.stopped()) return;
+    const db = this.host.readyDb();
+    if (db === null || !db.isOpen) return;
+
+    const toExtract: Array<{ item: QueuedVisual; fullPath: string; hash: string }> = [];
+    const skipped: VisualEntryInput[] = [];
+
+    for (const item of items) {
+      if (db.visual.has(item.sid, model, item.kind)) continue;
+      const fullPath = this.located(item.kind, item.path);
+      if (fullPath === null) continue;
+      try {
+        const st = await stat(fullPath);
+        if (!st.isFile() || st.size === 0) {
+          skipped.push({
+            sid: item.sid,
+            model,
+            sourceKind: item.kind,
+            sourceHash: sourceHashOf(item.kind, fullPath, 0),
+            dhash: "",
+            dims: 0,
+            fullVec: new Int8Array(0),
+            animalVec: null,
+          });
+          continue;
+        }
+        toExtract.push({ item, fullPath, hash: sourceHashOf(item.kind, fullPath, st.size) });
+      } catch {
+        // Missing file on disk: record sentinel so backlog does not spin on deleted files.
+        skipped.push({
+          sid: item.sid,
+          model,
+          sourceKind: item.kind,
+          sourceHash: sourceHashOf(item.kind, fullPath, 0),
+          dhash: "",
+          dims: 0,
+          fullVec: new Int8Array(0),
+          animalVec: null,
+        });
+      }
+    }
+
+    const toSave: VisualEntryInput[] = [...skipped];
+    if (toExtract.length > 0) {
+      try {
+        const extracted = await this.host.batchRunner()(
+          toExtract.map((e) => e.fullPath),
+          signal
+        );
+        if (this.stopping || this.host.stopped()) return;
+        const byPath = new Map(extracted.map((r) => [r.path, r]));
+        for (const entry of toExtract) {
+          const res = byPath.get(entry.fullPath);
+          if (res === undefined) continue;
+          if (!res.ok || res.fullVec === undefined || res.dims === undefined || res.dims <= 0) {
+            toSave.push({
+              sid: entry.item.sid,
+              model,
+              sourceKind: entry.item.kind,
+              sourceHash: entry.hash,
+              dhash: "",
+              dims: 0,
+              fullVec: new Int8Array(0),
+              animalVec: null,
+            });
+            continue;
+          }
+          toSave.push({
+            sid: entry.item.sid,
+            model: res.model ?? model,
+            sourceKind: entry.item.kind,
+            sourceHash: entry.hash,
+            dhash: res.dhash ?? "",
+            dims: res.dims,
+            fullVec: res.fullVec,
+            animalVec: res.animalVec ?? null,
+          });
+        }
+      } catch (err) {
+        if (!isAborted(err)) logError("visual", err);
+        return;
+      }
+    }
+
+    if (toSave.length > 0) {
+      const liveDb = this.host.readyDb();
+      if (liveDb !== null && liveDb.isOpen) {
+        liveDb.visual.putBatch(toSave);
+        this.cachedStats = null;
+      }
+    }
+  }
+
+  /** Settles once the active visual indexing pass finishes (test helper). */
+  async idle(): Promise<void> {
+    while (this.worker !== null) await this.worker;
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    this.backlogPending = false;
+    this.queue.length = 0;
+    this.queued.clear();
+    this.activeAbort?.abort();
+    if (this.worker === null) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<void>((done) => {
+      timer = setTimeout(done, STOP_WAIT_MS);
+      timer.unref();
+    });
+    await Promise.race([this.worker.catch(() => {}), waited]);
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}

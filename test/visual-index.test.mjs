@@ -1,0 +1,316 @@
+/**
+ * Opt-in local visual image indexing and `search_by_image` (WAZAP_VISUAL_INDEX=off|local, schema v12):
+ * - off by default; invalid WAZAP_VISUAL_INDEX refused;
+ * - v12 media_visual table stores dhash64 + peak-scaled int8 full/animal vectors,
+ *   upgrades preview rows when an original arrives, and deletes features on tombstone;
+ * - calibrated scoring separates exact/rotated/thumbnail matches, cross-angle same animal,
+ *   background traps and low-hamming receipt collisions;
+ * - AccountVisualIndex stays off by default, drains kept images in batches when local;
+ * - search_by_image MCP tool supports file_path and data_base64, returns nearby contexts,
+ *   respects #private and #no-catchup, and refuses file_path on remote sessions.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { visualIndexSetting } from "../dist/config.js";
+import { scoreVisualCandidate } from "../dist/visual.js";
+import { WhatsAppService } from "../dist/whatsapp.js";
+import { connectedService, schemaCheckedTools } from "./helpers.mjs";
+import { openTemp, sid, textMessage, PEER, T0 } from "./db-fixtures.mjs";
+
+const ME = "40700000001@s.whatsapp.net";
+const MODEL = "apple-vision-fp2";
+
+function unitVec(dims, weights) {
+  const raw = new Float64Array(dims);
+  let maxAbs = 0;
+  for (let i = 0; i < weights.length && i < dims; i++) {
+    raw[i] = weights[i];
+    if (Math.abs(raw[i]) > maxAbs) maxAbs = Math.abs(raw[i]);
+  }
+  const out = new Int8Array(dims);
+  if (maxAbs === 0) return out;
+  const scale = 127 / maxAbs;
+  for (let i = 0; i < dims; i++) {
+    out[i] = Math.max(-127, Math.min(127, Math.round(raw[i] * scale)));
+  }
+  return out;
+}
+
+test("WAZAP_VISUAL_INDEX setting defaults to off, accepts local, and refuses unknown values", () => {
+  assert.equal(visualIndexSetting(undefined), "off");
+  assert.equal(visualIndexSetting(""), "off");
+  assert.equal(visualIndexSetting("off"), "off");
+  assert.equal(visualIndexSetting("0"), "off");
+  assert.equal(visualIndexSetting("false"), "off");
+  assert.equal(visualIndexSetting("local"), "local");
+  assert.equal(visualIndexSetting("LOCAL"), "local");
+  assert.throws(() => visualIndexSetting("cloud"), /WAZAP_VISUAL_INDEX must be off or local/);
+});
+
+test("calibrated visual scoring separates exact, cross-angle animal, background trap and receipt collision", () => {
+  // Exact thumbnail: hamming=2, full=0.75 -> exact
+  assert.equal(scoreVisualCandidate("auto", 2, 0.75, 0.7, true)?.matchKind, "exact");
+  // Receipt collision: hamming=4, full=0.35 -> rejected
+  assert.equal(scoreVisualCandidate("auto", 4, 0.35, undefined, false), null);
+  // Same dog different angle: full=0.85, animal=0.92 -> combined 0.892 -> similar
+  const sameDog = scoreVisualCandidate("auto", 32, 0.85, 0.92, true);
+  assert.equal(sameDog?.matchKind, "similar");
+  assert.ok(sameDog.score > 0.88);
+  // Same gravel different dog: full=0.84, animal=0.68 -> combined 0.744 -> rejected in auto, kept in similar
+  assert.equal(scoreVisualCandidate("auto", 32, 0.84, 0.68, true), null);
+  assert.equal(scoreVisualCandidate("similar", 32, 0.84, 0.68, true)?.matchKind, "similar");
+});
+
+test("v12 DB: media_visual upserts, upgrades preview to original, searches with filters, and wipes on tombstone", () => {
+  const { db } = openTemp();
+  try {
+    const exactSid = sid(false, PEER, "IMG1");
+    const dogSid = sid(false, PEER, "IMG2");
+    const trapSid = sid(false, PEER, "IMG3");
+
+    db.messages.upsert({ ...textMessage(PEER, "IMG1", T0, "Kaori"), type: "image" });
+    db.messages.upsert({ ...textMessage(PEER, "IMG2", T0 + 1_000, "same dog"), type: "image" });
+    db.messages.upsert({ ...textMessage(PEER, "IMG3", T0 + 2_000, "other dog"), type: "image" });
+    db.messages.setMedia(exactSid, "preview", "previews/p1.jpg");
+    db.messages.setMedia(dogSid, "original", "kept/1700000000000-1111aaaa.jpeg");
+    db.messages.setMedia(trapSid, "original", "kept/1700000000001-2222bbbb.jpeg");
+
+    assert.equal(db.visual.pendingImages(MODEL, 10).length, 3);
+
+    const qFull = unitVec(16, [1, 0, 0, 0]);
+    const qAnim = unitVec(16, [1, 0, 0, 0]);
+
+    // Store preview first, then record original -> pendingImages picks it up for upgrade!
+    db.visual.put({
+      sid: exactSid,
+      model: MODEL,
+      sourceKind: "preview",
+      sourceHash: "h1",
+      dhash: "ff00ff00ff00ff03",
+      dims: 16,
+      fullVec: unitVec(16, [0.75, 0.66, 0, 0]),
+      animalVec: null,
+    });
+    assert.equal(db.visual.has(exactSid, MODEL, "preview"), true);
+    assert.equal(db.visual.has(exactSid, MODEL, "original"), false);
+
+    db.messages.setMedia(exactSid, "original", "kept/1700000000002-3333cccc.jpeg");
+    assert.equal(db.visual.pendingImages(MODEL, 10).some((p) => p.sid === exactSid && p.kind === "original"), true);
+
+    db.visual.putBatch([
+      {
+        sid: exactSid,
+        model: MODEL,
+        sourceKind: "original",
+        sourceHash: "h1-orig",
+        dhash: "ff00ff00ff00ff03",
+        dims: 16,
+        fullVec: unitVec(16, [0.99, 0.14, 0, 0]),
+        animalVec: qAnim,
+      },
+      {
+        sid: dogSid,
+        model: MODEL,
+        sourceKind: "original",
+        sourceHash: "h2",
+        dhash: "00ff00ff00ff00ff",
+        dims: 16,
+        fullVec: unitVec(16, [0.85, 0.527, 0, 0]),
+        animalVec: unitVec(16, [0.93, 0.368, 0, 0]),
+      },
+      {
+        sid: trapSid,
+        model: MODEL,
+        sourceKind: "original",
+        sourceHash: "h3",
+        dhash: "0f0f0f0f0f0f0f0f",
+        dims: 16,
+        fullVec: unitVec(16, [0.84, 0.543, 0, 0]),
+        animalVec: unitVec(16, [0.68, 0.733, 0, 0]),
+      },
+    ]);
+
+    const stats = db.visual.stats(MODEL);
+    assert.equal(stats.totalLocalImages, 3);
+    assert.equal(stats.indexed, 3);
+    assert.equal(stats.pending, 0);
+
+    const autoHits = db.visual.search({
+      model: MODEL,
+      mode: "auto",
+      dhash: "ff00ff00ff00ff00",
+      dhashRot: ["ff00ff00ff00ff00"],
+      fullVec: qFull,
+      animalVec: qAnim,
+      limit: 10,
+    });
+    assert.deepEqual(
+      autoHits.map((h) => [h.message.sid, h.matchKind]),
+      [
+        [exactSid, "exact"],
+        [dogSid, "similar"],
+      ]
+    );
+
+    // Tombstone deletes the media_visual row via v12 trigger and drops it from search.
+    db.messages.delete(exactSid);
+    const afterDelete = db.visual.search({
+      model: MODEL,
+      mode: "auto",
+      dhash: "ff00ff00ff00ff00",
+      dhashRot: ["ff00ff00ff00ff00"],
+      fullVec: qFull,
+      animalVec: qAnim,
+      limit: 10,
+    });
+    assert.deepEqual(afterDelete.map((h) => h.message.sid), [dogSid]);
+    assert.deepEqual(db.integrityCheck(), { ok: true, problems: [] });
+  } finally {
+    db.close();
+  }
+});
+
+test("AccountVisualIndex indexes kept images when local, search_by_image returns context, respects #private/#no-catchup and remote localFiles=false", async (t) => {
+  const offSvc = connectedService(WhatsAppService, {
+    prefix: "wazap-vis-off-",
+    id: ME,
+    name: "Owner",
+    config: { persistHistory: true, visualIndex: "off" },
+  });
+  const onSvc = connectedService(WhatsAppService, {
+    prefix: "wazap-vis-on-",
+    id: ME,
+    name: "Owner",
+    config: { persistHistory: true, visualIndex: "local" },
+  });
+  t.after(async () => {
+    await offSvc.svc.stop();
+    await onSvc.svc.stop();
+  });
+
+  const vec = unitVec(16, [1, 0, 0, 0]);
+  let offBatchCalls = 0;
+  offSvc.svc.visualInfoRunner = async () => ({
+    version: "1.0.0",
+    backend: "test",
+    model: MODEL,
+    dims: 16,
+    quant: "int8",
+    phash: "dhash64",
+    animals: true,
+  });
+  offSvc.svc.visualBatchRunner = async () => {
+    offBatchCalls++;
+    return [];
+  };
+
+  const scannedPaths = [];
+  onSvc.svc.visualInfoRunner = async () => ({
+    version: "1.0.0",
+    backend: "test",
+    model: MODEL,
+    dims: 16,
+    quant: "int8",
+    phash: "dhash64",
+    animals: true,
+  });
+  onSvc.svc.visualBatchRunner = async (paths) => {
+    scannedPaths.push(...paths);
+    return paths.map((p) => ({
+      path: p,
+      ok: true,
+      model: MODEL,
+      dims: 16,
+      dhash: "aabbccddeeff0011",
+      fullVec: vec,
+      animalVec: vec,
+      animalLabel: "Dog",
+      animalConf: 0.99,
+    }));
+  };
+  onSvc.svc.visualQueryRunner = async (p) => ({
+    path: p,
+    ok: true,
+    model: MODEL,
+    dims: 16,
+    dhash: "aabbccddeeff0011",
+    dhashRot: ["aabbccddeeff0011"],
+    fullVec: vec,
+    animalVec: vec,
+    animalLabel: "Dog",
+    animalConf: 0.99,
+  });
+  onSvc.svc.visualIndex.paceMs = 0;
+
+  const PRIV = "40700000099@s.whatsapp.net";
+  const NC = "40700000088@s.whatsapp.net";
+
+  for (const fx of [offSvc, onSvc]) {
+    const keptDir = join(fx.svc.config.dataDir, "accounts", "default", "kept");
+    mkdirSync(keptDir, { recursive: true });
+    const f1 = join(keptDir, "1700000000000-1234abcd.jpeg");
+    const f2 = join(keptDir, "1700000000001-2345bcde.jpeg");
+    const f3 = join(keptDir, "1700000000002-3456cdef.jpeg");
+    writeFileSync(f1, Buffer.from("fake-jpeg-1"));
+    writeFileSync(f2, Buffer.from("fake-jpeg-2"));
+    writeFileSync(f3, Buffer.from("fake-jpeg-3"));
+
+    fx.svc.db.identity.upsertContact({ jid: PEER, name: "Angela", listed: true });
+    fx.svc.db.identity.upsertContact({ jid: PRIV, name: "Secret", listed: true });
+    fx.svc.db.identity.upsertContact({ jid: NC, name: "Bot", listed: true });
+    fx.svc.db.identity.updateFields(PRIV, { addTags: ["private"] });
+    fx.svc.db.identity.updateFields(NC, { addTags: ["no-catchup"] });
+
+    const now = Date.now();
+    fx.svc.db.messages.upsert({ chatJid: PEER, keyId: "CTX1", fromMe: false, ts: now - 70_000, type: "text", text: "Kaori chip 642090003900337" });
+    fx.svc.db.messages.upsert({ chatJid: PEER, keyId: "IMG1", fromMe: false, ts: now - 60_000, type: "image", text: "[image]" });
+    fx.svc.db.messages.upsert({ chatJid: PEER, keyId: "CTX2", fromMe: false, ts: now - 50_000, type: "text", text: "Predat la adoptr" });
+    fx.svc.db.messages.upsert({ chatJid: PRIV, keyId: "IMG2", fromMe: false, ts: now - 40_000, type: "image", text: "[image]" });
+    fx.svc.db.messages.upsert({ chatJid: NC, keyId: "IMG3", fromMe: false, ts: now - 30_000, type: "image", text: "[image]" });
+
+    fx.svc.db.messages.setMedia(sid(false, PEER, "IMG1"), "original", f1);
+    fx.svc.db.messages.setMedia(sid(false, PRIV, "IMG2"), "original", f2);
+    fx.svc.db.messages.setMedia(sid(false, NC, "IMG3"), "original", f3);
+
+    fx.svc.visualIndex.boot();
+  }
+
+  await offSvc.svc.visualIndexIdle();
+  await onSvc.svc.visualIndexIdle();
+
+  assert.equal(offBatchCalls, 0, "visual index stays off by default");
+  assert.equal(scannedPaths.length, 3, "all 3 kept images indexed in one batch");
+  assert.equal(onSvc.svc.getStatus().visual.indexed, 3);
+  assert.equal(onSvc.svc.getStatus().visual.pending, 0);
+
+  const queryPath = join(onSvc.svc.config.dataDir, "query.jpg");
+  writeFileSync(queryPath, Buffer.from("fake-query-jpeg"));
+
+  // Local MCP session: file_path works, returns Angela's match + context, omits #private and #no-catchup.
+  const localTools = schemaCheckedTools(onSvc.svc, { allowWrite: false, allowLocalFiles: true });
+  const localRes = await localTools.call("search_by_image", { file_path: queryPath });
+  assert.equal(localRes.isError, undefined);
+  assert.equal(localRes.structuredContent.count, 1);
+  assert.equal(localRes.structuredContent.messages[0].message_id, sid(false, PEER, "IMG1"));
+  assert.equal(localRes.structuredContent.messages[0].match_kind, "exact");
+  assert.equal(localRes.structuredContent.private_omitted, 1);
+  assert.equal(localRes.structuredContent.no_catchup_omitted, 1);
+  assert.equal(localRes.structuredContent.contexts.length, 1);
+  assert.ok(localRes.structuredContent.contexts[0].messages.some((m) => m.text.includes("642090003900337")));
+
+  // Remote MCP session: file_path is rejected with MEDIA_ACCESS_DENIED, while data_base64 succeeds!
+  const remoteTools = schemaCheckedTools(onSvc.svc, { allowWrite: false, allowLocalFiles: false });
+  const denied = await remoteTools.call("search_by_image", { file_path: queryPath });
+  assert.equal(denied.isError, true);
+  assert.match(denied.content[0].text, /MEDIA_ACCESS_DENIED/);
+
+  const b64Res = await remoteTools.call("search_by_image", {
+    data_base64: Buffer.from("fake-query-jpeg").toString("base64"),
+    chat_id: PRIV,
+  });
+  assert.equal(b64Res.isError, undefined);
+  assert.equal(b64Res.structuredContent.count, 1);
+  assert.equal(b64Res.structuredContent.messages[0].message_id, sid(false, PRIV, "IMG2"));
+});
