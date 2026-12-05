@@ -216,3 +216,23 @@ test("over HTTP only a write credential's declared body may pass 100 KiB, up to 
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal((await post(base, "synthetic-writer", { body: big })).status, 200, "room again once they are gone");
 });
+
+test("when visualIndex is local, an authenticated read-only credential may send declared bodies up to 8 MiB for search_by_image", async (t) => {
+  const { svc } = setup(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const port = await startHttpEndpoint(asToolSource(svc), { ...svc.config, readOnly: true, visualIndex: "local" }, {
+    host: "127.0.0.1",
+    port: 0,
+    openRead: false,
+    signal: stop.signal,
+    credentials: [{ token: "synthetic-reader", write: false }],
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const big = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x".repeat(MCP_BODY_MAX_BYTES * 2), version: "1" } } }));
+  assert.equal((await post(base, "synthetic-reader", { body: big })).status, 200, "read credential passes >100 KiB when visualIndex=local");
+  const huge = Buffer.alloc(MCP_WRITE_BODY_MAX_BYTES + 1, 0x20);
+  const ans = await post(base, "synthetic-reader", { body: huge });
+  assert.equal(ans.status, 413);
+  assert.match(JSON.parse(ans.text).error.message, /search_by_image's data_base64 at its 5 MB/);
+});

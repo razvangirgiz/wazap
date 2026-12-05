@@ -94,7 +94,7 @@ function round4(n: number): number {
 }
 
 export class VisualIndex {
-  private cache: { model: string; rows: CachedRow[] } | null = null;
+  private cache: { model: string; count: number; latest: number; rows: CachedRow[] } | null = null;
 
   constructor(
     private readonly c: Connection,
@@ -106,16 +106,16 @@ export class VisualIndex {
     this.cache = null;
   }
 
-  /** Whether a message already has a visual row for `model` at equal or better quality (`original`/`opened` beats `preview`). */
+  /** Whether a message already has a valid (dims > 0) visual row for `model` at equal or better quality (`original`/`opened` beats `preview`). */
   has(sid: string, model: string, sourceKind: VisualSourceKind = "original"): boolean {
     const msg = this.messages.get(sid);
     if (msg === null) return false;
-    const row = this.c.get<{ source_kind: string }>(
-      "SELECT source_kind FROM media_visual WHERE message_id = ? AND model = ?",
+    const row = this.c.get<{ source_kind: string; dims: number }>(
+      "SELECT source_kind, dims FROM media_visual WHERE message_id = ? AND model = ?",
       msg.id,
       model
     );
-    if (row === undefined) return false;
+    if (row === undefined || row.dims <= 0) return false;
     if (sourceKind === "preview") return true;
     return row.source_kind !== "preview";
   }
@@ -261,7 +261,18 @@ export class VisualIndex {
   }
 
   private loadCache(model: string): CachedRow[] {
-    if (this.cache !== null && this.cache.model === model) return this.cache.rows;
+    const sig = this.c.get<{ n: number; latest: number }>(
+      "SELECT count(*) AS n, coalesce(max(updated_at), 0) AS latest FROM media_visual WHERE model = ? AND dims > 0",
+      model
+    )!;
+    if (
+      this.cache !== null &&
+      this.cache.model === model &&
+      this.cache.count === sig.n &&
+      this.cache.latest === sig.latest
+    ) {
+      return this.cache.rows;
+    }
     const rawRows = this.c.all<{
       message_id: number;
       dhash: string;
@@ -284,7 +295,7 @@ export class VisualIndex {
         sourceKind: (row.source_kind === "preview" || row.source_kind === "opened" ? row.source_kind : "original"),
       });
     }
-    this.cache = { model, rows };
+    this.cache = { model, count: sig.n, latest: sig.latest, rows };
     return rows;
   }
 

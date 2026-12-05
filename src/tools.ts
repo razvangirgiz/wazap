@@ -2605,7 +2605,7 @@ function renderVisualSearch(
     const body = textCap === null ? m.text : truncate(oneLine(m.text), textCap);
     const ocr = m.ocr_text ? ` [ocr: ${compactExtraText(m.ocr_text, textCap)}]` : "";
     lines.push(
-      `- ${shortStamp(m.timestamp, today)} ${chatRef(m)} [${scoreBits}] ${senderLabel(m, introduced)}: ${body}${ocr} · ${m.message_id}`
+      `- ${shortStamp(m.timestamp, today)} ${senderLabel(m, introduced)} [${scoreBits}] · in ${chatRef(m)}: ${body}${ocr} · ${m.message_id}`
     );
   }
   for (const note of notes) {

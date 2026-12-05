@@ -8,7 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AccountPaths, Config } from "../config.js";
 import type { AccountDb, StoredMessage, VisualEntryInput, VisualSourceKind } from "../db/index.js";
@@ -39,7 +39,7 @@ import { pageLimit } from "./util.js";
 import type { MessageViews } from "./views.js";
 
 const KEPT_NAME = /^\d+-[0-9a-f]{8}\.[a-z0-9]{1,16}$/i;
-const PREVIEW_NAME = /^[A-Za-z0-9_.@+-]{3,240}$/;
+const PREVIEW_NAME = /^[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]{2,239}$/;
 const VISUAL_BATCH = 32;
 const STOP_WAIT_MS = 3_000;
 const DEFAULT_PACE_MS = 50;
@@ -83,6 +83,7 @@ export class AccountVisualIndex {
   private stopping = false;
   private warnedMissing = false;
   private activeAbort: AbortController | null = null;
+  private readonly openedTasks = new Map<string, { abort: AbortController; done: Promise<void> }>();
   private activeModel: string | null = null;
   private cachedStats: { at: number; status: VisualStatus } | null = null;
   /** Delay between batches so visual indexing stays polite on CPU; tests set 0. */
@@ -113,6 +114,7 @@ export class AccountVisualIndex {
 
   private located(kind: "original" | "preview", storedPath: string): string | null {
     const name = basename(storedPath);
+    if (name.includes("..")) return null;
     if (kind === "original") return KEPT_NAME.test(name) ? join(this.paths.keptDir, name) : null;
     return PREVIEW_NAME.test(name) ? join(this.paths.previewsDir, name) : null;
   }
@@ -147,8 +149,9 @@ export class AccountVisualIndex {
   /** An image was opened on demand (get_media): index it visually if not yet indexed as original/opened. */
   noteOpened(sid: string, buffer: Buffer, mime: string): void {
     if (!this.available() || !/^image\//i.test(mime) || /^image\/svg/i.test(mime)) return;
-    void (async () => {
-      const abort = new AbortController();
+    if (this.openedTasks.has(sid)) return;
+    const abort = new AbortController();
+    const done = (async () => {
       try {
         const model = await this.resolveModel(abort.signal);
         if (model === null || this.stopping || this.host.stopped()) return;
@@ -175,8 +178,11 @@ export class AccountVisualIndex {
         }
       } catch (err) {
         if (!isAborted(err)) logError("visual", err);
+      } finally {
+        this.openedTasks.delete(sid);
       }
     })();
+    this.openedTasks.set(sid, { abort, done });
   }
 
   status(): VisualStatus {
@@ -234,15 +240,22 @@ export class AccountVisualIndex {
             opts.signal
           );
         } else if (query.filePath !== undefined) {
-          const info = await stat(query.filePath).catch((err: unknown) => {
+          if (!isAbsolute(query.filePath)) {
             throw new WazapError(
               "INVALID_ID",
-              `Cannot read query image (${err instanceof Error ? err.message : "missing file"}).`,
+              "file_path must be an absolute path.",
+              "Pass an absolute path to a local image file, or pass data_base64"
+            );
+          }
+          const info = await stat(query.filePath).catch(() => {
+            throw new WazapError(
+              "INVALID_ID",
+              "Query image file is not accessible.",
               "Pass a readable absolute path to an image file, or pass data_base64"
             );
           });
-          if (info.isDirectory()) {
-            throw new WazapError("INVALID_ID", "file_path points to a directory, not an image.", "Pass a path to an image file");
+          if (!info.isFile()) {
+            throw new WazapError("INVALID_ID", "file_path must point to a regular image file.", "Pass a path to an image file");
           }
           if (info.size === 0) {
             throw new WazapError("INVALID_ID", "Query image file is empty.", "Pass a valid image file");
@@ -442,7 +455,19 @@ export class AccountVisualIndex {
     for (const item of items) {
       if (db.visual.has(item.sid, model, item.kind)) continue;
       const fullPath = this.located(item.kind, item.path);
-      if (fullPath === null) continue;
+      if (fullPath === null) {
+        skipped.push({
+          sid: item.sid,
+          model,
+          sourceKind: item.kind,
+          sourceHash: sourceHashOf(item.kind, item.path, 0),
+          dhash: "",
+          dims: 0,
+          fullVec: new Int8Array(0),
+          animalVec: null,
+        });
+        continue;
+      }
       try {
         const st = await stat(fullPath);
         if (!st.isFile() || st.size === 0) {
@@ -459,18 +484,23 @@ export class AccountVisualIndex {
           continue;
         }
         toExtract.push({ item, fullPath, hash: sourceHashOf(item.kind, fullPath, st.size) });
-      } catch {
-        // Missing file on disk: record sentinel so backlog does not spin on deleted files.
-        skipped.push({
-          sid: item.sid,
-          model,
-          sourceKind: item.kind,
-          sourceHash: sourceHashOf(item.kind, fullPath, 0),
-          dhash: "",
-          dims: 0,
-          fullVec: new Int8Array(0),
-          animalVec: null,
-        });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          // Missing file on disk: record sentinel so backlog does not spin on deleted files.
+          skipped.push({
+            sid: item.sid,
+            model,
+            sourceKind: item.kind,
+            sourceHash: sourceHashOf(item.kind, fullPath, 0),
+            dhash: "",
+            dims: 0,
+            fullVec: new Int8Array(0),
+            animalVec: null,
+          });
+        } else {
+          logError("visual", err);
+        }
       }
     }
 
@@ -525,9 +555,14 @@ export class AccountVisualIndex {
     }
   }
 
-  /** Settles once the active visual indexing pass finishes (test helper). */
+  /** Settles once the active visual indexing pass and any in-flight noteOpened tasks finish (test helper). */
   async idle(): Promise<void> {
-    while (this.worker !== null) await this.worker;
+    while (this.worker !== null || this.openedTasks.size > 0) {
+      if (this.worker !== null) await this.worker;
+      if (this.openedTasks.size > 0) {
+        await Promise.allSettled([...this.openedTasks.values()].map((task) => task.done));
+      }
+    }
   }
 
   async stop(): Promise<void> {
@@ -536,13 +571,19 @@ export class AccountVisualIndex {
     this.queue.length = 0;
     this.queued.clear();
     this.activeAbort?.abort();
-    if (this.worker === null) return;
+    const pending: Array<Promise<unknown>> = [];
+    if (this.worker !== null) pending.push(this.worker.catch(() => {}));
+    for (const task of this.openedTasks.values()) {
+      task.abort.abort();
+      pending.push(task.done.catch(() => {}));
+    }
+    if (pending.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const waited = new Promise<void>((done) => {
       timer = setTimeout(done, STOP_WAIT_MS);
       timer.unref();
     });
-    await Promise.race([this.worker.catch(() => {}), waited]);
+    await Promise.race([Promise.allSettled(pending), waited]);
     if (timer !== undefined) clearTimeout(timer);
   }
 }

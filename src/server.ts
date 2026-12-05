@@ -805,11 +805,18 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
   const largeBody = express.json({ limit: MCP_WRITE_BODY_MAX_BYTES, inflate: false });
   // A body past its limit is answered as JSON-RPC, so an MCP client shows the agent the limit and what to do instead
   // (the SDK puts the answer's text in the error it throws), not an anonymous 413.
+  const canSendLargeBody = (req: Request): boolean => {
+    const authed = req as AuthedRequest;
+    if (authed.mcpWrite === true) return true;
+    return config.visualIndex === "local" && authed.sessionOwner !== undefined && authed.sessionOwner !== ANONYMOUS_OWNER;
+  };
   const tooLarge = (req: Request, res: Response): void => {
     const write = (req as AuthedRequest).mcpWrite === true;
     const message = write
       ? `Request too large: a call to wazap carries at most ${MCP_WRITE_BODY_MAX_BYTES / 1_048_576} MB, its length declared, which holds send_message's data_base64 at its 5 MB. Put a larger file at a public URL and pass url instead.`
-      : `Request too large: a call from a read-only connection carries at most ${MCP_BODY_MAX_BYTES / 1024} KB.`;
+      : canSendLargeBody(req)
+        ? `Request too large: a call to wazap carries at most ${MCP_WRITE_BODY_MAX_BYTES / 1_048_576} MB, its length declared, which holds search_by_image's data_base64 at its 5 MB. Resize the query image and try again.`
+        : `Request too large: a call from a read-only connection carries at most ${MCP_BODY_MAX_BYTES / 1024} KB.`;
     res.status(413).json({ jsonrpc: "2.0", error: { code: -32600, message }, id: null });
   };
   const parsed =
@@ -821,11 +828,12 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
   let largeInFlight = 0;
   const mcpBody = (req: Request, res: Response, next: NextFunction): void => {
     const declared = Number(req.headers["content-length"]);
-    if ((req as AuthedRequest).mcpWrite === true && Number.isFinite(declared) && declared > MCP_WRITE_BODY_MAX_BYTES) {
+    const largeAllowed = canSendLargeBody(req);
+    if (largeAllowed && Number.isFinite(declared) && declared > MCP_WRITE_BODY_MAX_BYTES) {
       tooLarge(req, res);
       return;
     }
-    if ((req as AuthedRequest).mcpWrite !== true || !Number.isFinite(declared) || declared <= MCP_BODY_MAX_BYTES) {
+    if (!largeAllowed || !Number.isFinite(declared) || declared <= MCP_BODY_MAX_BYTES) {
       smallBody(req, res, parsed(req, res, next));
       return;
     }

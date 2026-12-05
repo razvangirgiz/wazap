@@ -313,4 +313,61 @@ test("AccountVisualIndex indexes kept images when local, search_by_image returns
   assert.equal(b64Res.isError, undefined);
   assert.equal(b64Res.structuredContent.count, 1);
   assert.equal(b64Res.structuredContent.messages[0].message_id, sid(false, PRIV, "IMG2"));
+
+  // Relative file_path is rejected cleanly on local sessions too.
+  const relRes = await localTools.call("search_by_image", { file_path: "relative-query.jpg" });
+  assert.equal(relRes.isError, true);
+  assert.match(relRes.content[0].text, /absolute path/);
+
+  // noteOpened recovers a message that previously had a dims=0 sentinel and deduplicates concurrent opens.
+  const recSid = sid(false, PEER, "IMG_RECOVER");
+  onSvc.svc.db.messages.upsert({ chatJid: PEER, keyId: "IMG_RECOVER", fromMe: false, ts: Date.now() - 10_000, type: "image", text: "[image]" });
+  onSvc.svc.db.visual.put({ sid: recSid, model: MODEL, sourceKind: "original", sourceHash: "missing", dhash: "", dims: 0, fullVec: new Int8Array(0) });
+  assert.equal(onSvc.svc.db.visual.has(recSid, MODEL, "opened"), false, "dims=0 sentinel must not block recovery");
+  let queryCalls = 0;
+  onSvc.svc.visualQueryRunner = async (p) => {
+    queryCalls++;
+    await new Promise((r) => setTimeout(r, 20));
+    return { path: p, ok: true, model: MODEL, dims: 16, dhash: "aabbccddeeff0011", dhashRot: ["aabbccddeeff0011"], fullVec: vec };
+  };
+  const buf = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  onSvc.svc.visualIndex.noteOpened(recSid, buf, "image/jpeg");
+  onSvc.svc.visualIndex.noteOpened(recSid, buf, "image/jpeg");
+  await onSvc.svc.visualIndexIdle();
+  assert.equal(queryCalls, 1, "concurrent noteOpened calls for same sid are deduplicated");
+  assert.equal(onSvc.svc.db.visual.has(recSid, MODEL, "opened"), true, "recovered image is now indexed");
+
+  // Tombstone invalidates cached visual rows automatically (not kept stale in RAM).
+  onSvc.svc.db.messages.delete(recSid, Date.now());
+  const afterDel = await localTools.call("search_by_image", { file_path: queryPath });
+  assert.equal(afterDel.structuredContent.messages.some((m) => m.message_id === recSid), false);
+});
+
+test("mergeTwin preserves media_visual from folded lid twin when survivor lacks one", async (t) => {
+  const { db } = openTemp(t);
+  const lid = "12345678901234@lid";
+  const pn = "40700001111@s.whatsapp.net";
+  const now = Date.now();
+  db.messages.upsert({ chatJid: lid, keyId: "TWIN1", fromMe: false, ts: now - 5_000, type: "image", text: "[image]" });
+  db.messages.upsert({ chatJid: pn, keyId: "TWIN1", fromMe: false, ts: now - 5_000, type: "image", text: "[image]" });
+  const v = unitVec(16, [1, 0, 0, 0]);
+  db.visual.put({
+    sid: sid(false, lid, "TWIN1"),
+    model: MODEL,
+    sourceKind: "original",
+    sourceHash: "h_lid",
+    dhash: "ff00ff00ff00ff00",
+    dims: 16,
+    fullVec: v,
+  });
+  await db.learnLidPhone(lid, pn);
+  const hits = db.visual.search({
+    model: MODEL,
+    mode: "exact",
+    dhash: "ff00ff00ff00ff00",
+    fullVec: v,
+    limit: 5,
+  });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].message.chatJid, pn);
 });

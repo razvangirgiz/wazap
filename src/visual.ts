@@ -30,6 +30,7 @@ export const VISUAL_MISSING_ANIMAL_PENALTY = 0.95;
 const INFO_TIMEOUT_MS = 10_000;
 const QUERY_TIMEOUT_MS = 30_000;
 const BATCH_TIMEOUT_MS = 180_000;
+const BATCH_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 const VISUAL_RSS_BYTES = 768 * 1024 * 1024;
 const RSS_POLL_MS = 250;
 
@@ -201,7 +202,7 @@ export async function extractVisualQuery(
     throw new Error("vision-embed binary not found (install to ~/.local/bin/vision-embed or set VISION_EMBED_BIN)");
   }
   return helperSlots.run(async () => {
-    const { stdout } = await runNative(bin, ["extract", "--rotations", imagePath], {
+    const { stdout } = await runNative(bin, ["extract", "--rotations", "--", imagePath], {
       timeoutMs: QUERY_TIMEOUT_MS,
       maxRssBytes: VISUAL_RSS_BYTES,
       ...(signal === undefined ? {} : { signal }),
@@ -252,6 +253,11 @@ export async function extractVisualBatch(
   if (bin === null) {
     throw new Error("vision-embed binary not found");
   }
+  for (const p of paths) {
+    if (p.includes("\0")) {
+      throw new Error("vision-embed batch: image path contains NUL byte");
+    }
+  }
   return helperSlots.run(
     () =>
       new Promise<VisualExtract[]>((resolve, reject) => {
@@ -263,12 +269,14 @@ export async function extractVisualBatch(
         }
         let settled = false;
         let overLimit = false;
+        let stdoutOverflow = false;
         let timedOut = false;
         let reading = false;
         let stdout = "";
+        let stdoutBytes = 0;
         let stderr = "";
 
-        const child = spawn(bin, ["extract", "--stdin"], {
+        const child = spawn(bin, ["extract", "--stdin0"], {
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
         });
@@ -326,6 +334,12 @@ export async function extractVisualBatch(
         child.stdout.setEncoding("utf8");
         child.stderr.setEncoding("utf8");
         child.stdout.on("data", (chunk: string) => {
+          stdoutBytes += Buffer.byteLength(chunk, "utf8");
+          if (stdoutBytes > BATCH_MAX_STDOUT_BYTES) {
+            stdoutOverflow = true;
+            child.kill("SIGKILL");
+            return;
+          }
           stdout += chunk;
         });
         child.stderr.on("data", (chunk: string) => {
@@ -334,6 +348,7 @@ export async function extractVisualBatch(
         child.on("error", (err) => finish(err));
         child.on("close", (code) => {
           if (overLimit) finish(new NativeMemoryError(VISUAL_RSS_BYTES, stderr));
+          else if (stdoutOverflow) finish(new Error("vision-embed batch output exceeded limit"));
           else if (timedOut) finish(new Error("vision-embed batch timed out"));
           else if (signal?.aborted === true) finish(callCancelled());
           else if (code !== 0) finish(new Error(stderr.trim() || `vision-embed exited with code ${code ?? -1}`));
@@ -343,7 +358,7 @@ export async function extractVisualBatch(
         child.stdin.on("error", () => {
           /* closed early by child exit */
         });
-        child.stdin.end(`${paths.join("\n")}\n`);
+        child.stdin.end(`${paths.join("\0")}\0`);
       }),
     signal
   );
