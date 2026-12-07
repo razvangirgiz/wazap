@@ -1290,6 +1290,15 @@ END;
 `;
 // ---- end v12 ---------------------------------------------------------------
 
+/**
+ * Schema v13: an index on messages.key_id alone, so a message can be found by
+ * its bare stanza id (identity.findByKeyId) without scanning the table. The
+ * unique index messages_key has chat_id first. Adds an index, changes no row.
+ */
+const V13 = `
+CREATE INDEX IF NOT EXISTS messages_key_id ON messages(key_id);
+`;
+
 /** Every migration, in order. The schema version a build knows is the last one's. */
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: V1 },
@@ -1304,6 +1313,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 10, sql: V10 },
   { version: 11, sql: V11 },
   { version: 12, sql: V12 },
+  { version: 13, sql: V13 },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
