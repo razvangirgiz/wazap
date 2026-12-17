@@ -92,9 +92,13 @@ export class AccountVisualIndex {
   private retryAt = 0;
   /** Work came in while the helper was failing: the backlog scan picks it up once it may be asked again. */
   private backlogAfterRetry = false;
+  /** Wakes the worker when the pause ends, so deferred work does not wait for the next photo. */
+  private retryTimer: NodeJS.Timeout | null = null;
   private cachedStats: { at: number; status: VisualStatus } | null = null;
   /** Delay between batches so visual indexing stays polite on CPU; tests set 0. */
   paceMs = DEFAULT_PACE_MS;
+  /** How long a helper that failed to start is left alone; tests shorten it. */
+  retryMs = HELPER_RETRY_MS;
 
   constructor(
     private readonly host: VisualHost,
@@ -137,7 +141,7 @@ export class AccountVisualIndex {
       if (!isAborted(err)) {
         logError("visual", err);
         // A helper that cannot start is asked again only after a pause, not once per photo that arrives.
-        this.retryAt = Date.now() + HELPER_RETRY_MS;
+        this.retryAt = Date.now() + this.retryMs;
       }
       return null;
     }
@@ -146,8 +150,19 @@ export class AccountVisualIndex {
   /** While the helper is failing, new work waits for the backlog scan instead of queueing. */
   private waiting(): boolean {
     if (Date.now() >= this.retryAt) return false;
-    this.backlogAfterRetry = true;
+    this.deferToBacklog();
     return true;
+  }
+
+  /** Leaves work to the backlog scan, and makes sure one runs when the pause ends. */
+  private deferToBacklog(): void {
+    this.backlogAfterRetry = true;
+    if (this.retryTimer !== null || this.stopping) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.kick();
+    }, Math.max(0, this.retryAt - Date.now()));
+    this.retryTimer.unref();
   }
 
   /** Called once after storage and kept-media boot: schedules backlog visual indexing, newest first. */
@@ -311,6 +326,11 @@ export class AccountVisualIndex {
         );
       }
       this.activeModel = extracted.model;
+      // The helper answers again: work left during its pause need not wait for the pause to end.
+      if (this.retryAt !== 0) {
+        this.retryAt = 0;
+        this.kick();
+      }
 
       const scope = chatId === undefined ? undefined : this.identity.resolveId(chatId);
       const scopes =
@@ -437,7 +457,7 @@ export class AccountVisualIndex {
       const model = await this.resolveModel(abort.signal);
       if (model === null) {
         // Nothing can be indexed now: what was queued is left to the backlog scan, which finds every image not yet indexed.
-        if (this.queue.length > 0 || this.backlogPending) this.backlogAfterRetry = true;
+        if (this.queue.length > 0 || this.backlogPending) this.deferToBacklog();
         this.queue.length = 0;
         this.queued.clear();
         this.backlogPending = false;
@@ -600,6 +620,8 @@ export class AccountVisualIndex {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.backlogPending = false;
     this.queue.length = 0;
     this.queued.clear();

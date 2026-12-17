@@ -232,6 +232,11 @@ const NO_ROOM_TO_REVIVE = (live: number): string => `HTTP MCP session not revive
 /** Every anonymous loopback reader shares this owner; such sessions are never revived. */
 const ANONYMOUS_OWNER = "anonymous";
 
+/** Whether a connection comes from this machine's own loopback address. */
+function loopbackPeer(address: string | undefined): boolean {
+  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+}
+
 /** What kind of credential a request carries, for the log: never which one. */
 function credentialKind(req: AuthedRequest): CredentialKind {
   if (req.oauthClient !== undefined) return "oauth";
@@ -811,9 +816,11 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
   const canSendLargeBody = (req: Request): boolean => {
     const authed = req as AuthedRequest;
     if (authed.mcpWrite === true) return true;
+    if (!visualIndexOn(config) || authed.sessionOwner === undefined) return false;
     // Image search's data_base64 is the only query a remote or anonymous session has (file_path is refused there).
-    // Anonymous access answers loopback Hosts only, so it is this machine, like a token.
-    return visualIndexOn(config) && authed.sessionOwner !== undefined;
+    // An anonymous one gets the larger body only from this machine's own address: its Host check alone can be
+    // spoofed by a client on the network when the listener is exposed without a token.
+    return authed.sessionOwner !== ANONYMOUS_OWNER || loopbackPeer(req.socket.remoteAddress);
   };
   const tooLarge = (req: Request, res: Response): void => {
     const write = (req as AuthedRequest).mcpWrite === true;

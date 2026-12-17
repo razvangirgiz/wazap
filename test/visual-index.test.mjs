@@ -496,3 +496,48 @@ test("search_by_image naming a #private sender with from keeps another #private 
   assert.equal(hit.quoted.text, "[private]");
   assert.ok(!JSON.stringify(result).includes("diagnosticul"), "Dan's words appear nowhere");
 });
+
+test("photos left during a helper's pause are indexed when it answers again, with no photo arriving after", async (t) => {
+  const v = unitVec(16, [1, 0, 0, 0]);
+  const setUp = (prefix) => {
+    const { svc } = visualService(t, prefix);
+    let healthy = false;
+    svc.visualInfoRunner = async () => {
+      if (!healthy) throw new Error("swiftc: no such file");
+      return INFO;
+    };
+    svc.visualBatchRunner = async (paths) => paths.map((p) => ({ path: p, ok: true, model: MODEL, dims: 16, dhash: "aabbccddeeff0011", fullVec: v }));
+    svc.visualQueryRunner = async (p) => ({ path: p, ok: true, model: MODEL, dims: 16, dhash: "aabbccddeeff0011", dhashRot: ["aabbccddeeff0011"], fullVec: v });
+    const keptDir = join(svc.config.dataDir, "accounts", "default", "kept");
+    mkdirSync(keptDir, { recursive: true });
+    const add = (key, file) => {
+      writeFileSync(join(keptDir, file), Buffer.from(key));
+      svc.db.messages.upsert({ chatJid: PEER, keyId: key, fromMe: false, ts: Date.now() - 1_000, type: "image", text: "[image]" });
+      svc.db.messages.setMedia(sid(false, PEER, key), "original", join(keptDir, file));
+      svc.visualIndex.noteKept(sid(false, PEER, key), join(keptDir, file));
+    };
+    return { svc, add, heal: () => (healthy = true) };
+  };
+
+  // The pause ends on its own: a timer wakes the backlog scan.
+  const timed = setUp("wazap-vis-heal-timer-");
+  timed.svc.visualIndex.retryMs = 40;
+  timed.add("T1", "1700000000000-1234abcd.jpeg");
+  await timed.svc.visualIndexIdle();
+  timed.add("T2", "1700000000001-2345bcde.jpeg");
+  timed.heal();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await timed.svc.visualIndexIdle();
+  assert.equal(timed.svc.db.visual.has(sid(false, PEER, "T1"), MODEL), true);
+  assert.equal(timed.svc.db.visual.has(sid(false, PEER, "T2"), MODEL), true, "kept during the pause, indexed when it ended");
+
+  // A query that the helper answers ends the pause at once.
+  const asked = setUp("wazap-vis-heal-query-");
+  asked.add("Q1", "1700000000002-3456cdef.jpeg");
+  await asked.svc.visualIndexIdle();
+  asked.heal();
+  const { call } = schemaCheckedTools(asked.svc, { allowWrite: false, visualIndex: true });
+  await call("search_by_image", { data_base64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64") });
+  await asked.svc.visualIndexIdle();
+  assert.equal(asked.svc.db.visual.has(sid(false, PEER, "Q1"), MODEL), true);
+});
