@@ -266,7 +266,7 @@ test("AccountVisualIndex indexes kept images when local, search_by_image returns
     const now = Date.now();
     fx.svc.db.messages.upsert({ chatJid: PEER, keyId: "CTX1", fromMe: false, ts: now - 70_000, type: "text", text: "Kaori chip 642090003900337" });
     fx.svc.db.messages.upsert({ chatJid: PEER, keyId: "IMG1", fromMe: false, ts: now - 60_000, type: "image", text: "[image]" });
-    fx.svc.db.messages.upsert({ chatJid: PEER, keyId: "CTX2", fromMe: false, ts: now - 50_000, type: "text", text: "Predat la adoptr" });
+    fx.svc.db.messages.upsert({ chatJid: PEER, keyId: "CTX2", fromMe: false, ts: now - 50_000, type: "text", text: "Predat la noua familie" });
     fx.svc.db.messages.upsert({ chatJid: PRIV, keyId: "IMG2", fromMe: false, ts: now - 40_000, type: "image", text: "[image]" });
     fx.svc.db.messages.upsert({ chatJid: NC, keyId: "IMG3", fromMe: false, ts: now - 30_000, type: "image", text: "[image]" });
 
