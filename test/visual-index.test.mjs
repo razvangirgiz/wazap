@@ -289,7 +289,7 @@ test("AccountVisualIndex indexes kept images when local, search_by_image returns
   writeFileSync(queryPath, Buffer.from("fake-query-jpeg"));
 
   // Local MCP session: file_path works, returns Angela's match + context, omits #private and #no-catchup.
-  const localTools = schemaCheckedTools(onSvc.svc, { allowWrite: false, allowLocalFiles: true });
+  const localTools = schemaCheckedTools(onSvc.svc, { allowWrite: false, allowLocalFiles: true, visualIndex: true });
   const localRes = await localTools.call("search_by_image", { file_path: queryPath });
   assert.equal(localRes.isError, undefined);
   assert.equal(localRes.structuredContent.count, 1);
@@ -301,7 +301,7 @@ test("AccountVisualIndex indexes kept images when local, search_by_image returns
   assert.ok(localRes.structuredContent.contexts[0].messages.some((m) => m.text.includes("642090003900337")));
 
   // Remote MCP session: file_path is rejected with MEDIA_ACCESS_DENIED, while data_base64 succeeds!
-  const remoteTools = schemaCheckedTools(onSvc.svc, { allowWrite: false, allowLocalFiles: false });
+  const remoteTools = schemaCheckedTools(onSvc.svc, { allowWrite: false, allowLocalFiles: false, visualIndex: true });
   const denied = await remoteTools.call("search_by_image", { file_path: queryPath });
   assert.equal(denied.isError, true);
   assert.match(denied.content[0].text, /MEDIA_ACCESS_DENIED/);

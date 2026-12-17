@@ -216,7 +216,7 @@ function visualStatusLine(visual: StatusInfo["visual"]): string | null {
   if (visual === undefined || (!visual.enabled && visual.indexed === 0)) return null;
   const label = visual.enabled
     ? visual.state === "unavailable"
-      ? "on (vision-embed missing)"
+      ? "on (visual helper unavailable: macOS with the Xcode Command Line Tools)"
       : visual.model
         ? `on (${visual.model})`
         : "on"

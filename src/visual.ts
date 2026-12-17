@@ -1,19 +1,25 @@
 /**
- * Shared local visual feature extractor bridge (`vision-embed`, Apple Vision)
- * and calibrated scoring math for `search_by_image` (WAZAP_VISUAL_INDEX=local).
+ * Local visual feature extractor bridge (the `vision-embed` helper, Apple
+ * Vision) and calibrated scoring math for `search_by_image`
+ * (WAZAP_VISUAL_INDEX=local).
  *
- * Runs locally through the shared native helper slots with bounded concurrency,
- * memory and time; nothing ever leaves the machine.
+ * The helper is compiled once from vision-embed-swift.ts into `<dataDir>/bin/`
+ * on macOS with the Xcode Command Line Tools, as ocr.ts does its own. It runs
+ * through the shared native helper slots with bounded concurrency, memory and
+ * time; nothing ever leaves the machine.
  */
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { callCancelled, throwIfCancelled } from "./cancel.js";
+import { log } from "./logger.js";
 import { helperSlots, NativeMemoryError, residentBytes, runNative } from "./native-run.js";
+import { swiftcBin } from "./ocr.js";
 import { which } from "./transcribe/local.js";
+import { VISION_EMBED_SWIFT } from "./vision-embed-swift.js";
 
 /** Calibrated scoring thresholds shared with mezzenger. */
 export const VISUAL_EXACT_MAX_HAMMING = 6;
@@ -33,6 +39,15 @@ const BATCH_TIMEOUT_MS = 180_000;
 const BATCH_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 const VISUAL_RSS_BYTES = 768 * 1024 * 1024;
 const RSS_POLL_MS = 250;
+const COMPILE_TIMEOUT_MS = 120_000;
+const COMPILE_RSS_BYTES = 1024 * 1024 * 1024;
+const HELPER_HASH = createHash("sha256").update(VISION_EMBED_SWIFT).digest("hex").slice(0, 12);
+
+/** What to tell a user whose machine cannot run the helper. */
+export const VISUAL_HELPER_MISSING =
+  process.platform === "darwin"
+    ? "the visual helper could not be built: install the Xcode Command Line Tools (`xcode-select --install`) and restart wazap"
+    : "search_by_image needs macOS (Apple Vision); set WAZAP_VISION_EMBED_BIN to a compatible vision-embed build elsewhere";
 
 export type VisualSearchMode = "auto" | "exact" | "similar";
 
@@ -77,16 +92,19 @@ function isExecutable(filePath: string): boolean {
   }
 }
 
-/**
- * Locates the shared `vision-embed` helper binary without spawning.
- * Checks WAZAP_VISION_EMBED_BIN, VISION_EMBED_BIN, PATH, ~/.local/bin,
- * `<dataDir>/bin/`, and Homebrew prefixes (for launchd environments with minimal PATH).
- */
-export function findVisionEmbed(dataDir?: string): string | null {
-  for (const key of ["WAZAP_VISION_EMBED_BIN", "VISION_EMBED_BIN"]) {
-    const raw = process.env[key]?.trim();
-    if (raw && isExecutable(raw)) return raw;
-  }
+/** Where the helper compiled from this build's source lives inside `dataDir`. */
+export function visionEmbedBinaryPath(dataDir: string): string {
+  return join(dataDir, "bin", `wazap-vision-embed-${HELPER_HASH}`);
+}
+
+/** A binary named by WAZAP_VISION_EMBED_BIN (a development knob), when executable. */
+function overrideBin(): string | null {
+  const raw = process.env.WAZAP_VISION_EMBED_BIN?.trim();
+  return raw && isExecutable(raw) ? raw : null;
+}
+
+/** A separately installed `vision-embed` (PATH, ~/.local/bin, Homebrew): the fallback when nothing can compile. */
+function installedBin(dataDir?: string): string | null {
   const onPath = which("vision-embed");
   if (onPath !== null) return onPath;
   const candidates: string[] = [
@@ -101,16 +119,84 @@ export function findVisionEmbed(dataDir?: string): string | null {
   return null;
 }
 
+/**
+ * The helper binary already on disk, without spawning: the override, then the
+ * one compiled from this build's source, then a separately installed one.
+ */
+export function findVisionEmbed(dataDir?: string): string | null {
+  const override = overrideBin();
+  if (override !== null) return override;
+  if (dataDir !== undefined && isExecutable(visionEmbedBinaryPath(dataDir))) return visionEmbedBinaryPath(dataDir);
+  return installedBin(dataDir);
+}
+
+/** True when the helper is on disk or can be compiled here. */
 export function visualAvailable(dataDir?: string): boolean {
-  return findVisionEmbed(dataDir) !== null;
+  return findVisionEmbed(dataDir) !== null || (dataDir !== undefined && swiftcBin() !== null);
+}
+
+const compileCache = new Map<string, Promise<string | null>>();
+
+/**
+ * Compiles the helper into `<dataDir>/bin/` once, on macOS with swiftc.
+ * Null elsewhere, without swiftc, or when the compile fails (logged).
+ */
+export function compileVisionEmbed(dataDir: string, signal?: AbortSignal): Promise<string | null> {
+  const binPath = visionEmbedBinaryPath(dataDir);
+  if (isExecutable(binPath)) return Promise.resolve(binPath);
+  let pending = compileCache.get(binPath);
+  if (pending === undefined) {
+    pending = (async () => {
+      const compiler = swiftcBin();
+      if (compiler === null) return null;
+      const binDir = join(dataDir, "bin");
+      const suffix = randomBytes(6).toString("hex");
+      const srcPath = join(binDir, `wazap-vision-embed-${suffix}.swift`);
+      const tmpBin = join(binDir, `wazap-vision-embed-${suffix}.tmp`);
+      try {
+        await mkdir(binDir, { recursive: true, mode: 0o700 });
+        await writeFile(srcPath, VISION_EMBED_SWIFT, { mode: 0o600 });
+        await runNative(compiler, ["-O", "-whole-module-optimization", srcPath, "-o", tmpBin], {
+          timeoutMs: COMPILE_TIMEOUT_MS,
+          maxRssBytes: COMPILE_RSS_BYTES,
+          ...(signal === undefined ? {} : { signal }),
+        });
+        await chmod(tmpBin, 0o700);
+        await rename(tmpBin, binPath);
+        log(`visual: compiled the vision-embed helper (${binPath})`);
+        return binPath;
+      } catch (err) {
+        if (signal?.aborted !== true) log(`visual: compiling the vision-embed helper failed (${err instanceof Error ? err.message : "error"})`);
+        return null;
+      } finally {
+        await rm(srcPath, { force: true }).catch(() => {});
+        await rm(tmpBin, { force: true }).catch(() => {});
+      }
+    })();
+    compileCache.set(binPath, pending);
+    // A compile cut short by a shutdown, or one that failed, is tried again next time.
+    void pending.then((result) => {
+      if (result === null) compileCache.delete(binPath);
+    });
+  }
+  return pending;
+}
+
+/** The helper to run: the override, the compiled one (compiling it first if need be), or an installed one. */
+export async function ensureVisionEmbed(dataDir?: string, signal?: AbortSignal): Promise<string | null> {
+  const override = overrideBin();
+  if (override !== null) return override;
+  if (dataDir !== undefined) {
+    const compiled = await compileVisionEmbed(dataDir, signal);
+    if (compiled !== null) return compiled;
+  }
+  return installedBin(dataDir);
 }
 
 /** Queries and caches `vision-embed info` for the active binary. */
-export function visualBackendInfo(dataDir?: string, signal?: AbortSignal): Promise<VisualBackendInfo> {
-  const bin = findVisionEmbed(dataDir);
-  if (bin === null) {
-    return Promise.reject(new Error("vision-embed binary not found (install to ~/.local/bin/vision-embed or set VISION_EMBED_BIN)"));
-  }
+export async function visualBackendInfo(dataDir?: string, signal?: AbortSignal): Promise<VisualBackendInfo> {
+  const bin = await ensureVisionEmbed(dataDir, signal);
+  if (bin === null) throw new Error(VISUAL_HELPER_MISSING);
   let pending = infoCache.get(bin);
   if (pending === undefined) {
     pending = runNative(bin, ["info"], {
@@ -197,10 +283,8 @@ export async function extractVisualQuery(
   dataDir?: string,
   signal?: AbortSignal
 ): Promise<VisualExtract> {
-  const bin = findVisionEmbed(dataDir);
-  if (bin === null) {
-    throw new Error("vision-embed binary not found (install to ~/.local/bin/vision-embed or set VISION_EMBED_BIN)");
-  }
+  const bin = await ensureVisionEmbed(dataDir, signal);
+  if (bin === null) throw new Error(VISUAL_HELPER_MISSING);
   return helperSlots.run(async () => {
     const { stdout } = await runNative(bin, ["extract", "--rotations", "--", imagePath], {
       timeoutMs: QUERY_TIMEOUT_MS,
@@ -249,10 +333,8 @@ export async function extractVisualBatch(
   signal?: AbortSignal
 ): Promise<VisualExtract[]> {
   if (paths.length === 0) return [];
-  const bin = findVisionEmbed(dataDir);
-  if (bin === null) {
-    throw new Error("vision-embed binary not found");
-  }
+  const bin = await ensureVisionEmbed(dataDir, signal);
+  if (bin === null) throw new Error(VISUAL_HELPER_MISSING);
   for (const p of paths) {
     if (p.includes("\0")) {
       throw new Error("vision-embed batch: image path contains NUL byte");

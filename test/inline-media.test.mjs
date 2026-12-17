@@ -162,7 +162,11 @@ function post(base, token, { body, length = body.length, chunked = false, held =
     req.on("response", (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
-      res.on("end", () => resolve({ status: res.statusCode, retryAfter: res.headers["retry-after"], text: Buffer.concat(chunks).toString() }));
+      res.on("end", () => {
+        // A 413 answers before the body is read: stop sending, or the rest of it ends in EPIPE after the test.
+        if (res.statusCode === 413) req.destroy();
+        resolve({ status: res.statusCode, retryAfter: res.headers["retry-after"], text: Buffer.concat(chunks).toString() });
+      });
     });
     req.on("error", (err) => (held ? resolve({ status: "aborted" }) : reject(err)));
     if (held) {

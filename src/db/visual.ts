@@ -143,11 +143,12 @@ export class VisualIndex {
           );
           if (existing !== undefined && existing.source_kind !== "preview") continue;
         }
+        // A dims = 0 sentinel has no vector; node:sqlite binds an empty view as NULL, which full_vec refuses.
         const fullBytes = asUint8(entry.fullVec);
         const animalBytes = entry.animalVec != null && entry.animalVec.length > 0 ? asUint8(entry.animalVec) : null;
         this.c.run(
           `INSERT INTO media_visual(message_id, model, source_kind, source_hash, dhash, dims, full_vec, animal_vec, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, coalesce(?, zeroblob(0)), ?, ?)
            ON CONFLICT(message_id) DO UPDATE SET
              model = excluded.model,
              source_kind = excluded.source_kind,

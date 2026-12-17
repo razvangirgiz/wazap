@@ -78,7 +78,7 @@ export interface Config {
   indexDocuments?: IndexDocumentsMode;
   /** WAZAP_CHANGE_FEED: lists the `new_since` tool (`off` by default); a session in text answers never lists it. */
   changeFeed?: ChangeFeedMode;
-  /** WAZAP_VISUAL_INDEX: opt-in local visual image indexing for `search_by_image` (`off` by default, `local` uses `vision-embed`). */
+  /** WAZAP_VISUAL_INDEX: opt-in local visual image indexing for `search_by_image` (`off` by default, `local` uses the compiled `vision-embed` helper). */
   visualIndex?: VisualIndexMode;
   sources: Record<"dataDir" | "readOnly" | "transport" | "transcribe" | "webhook" | "recall" | "port", Source>;
   command: Command;
@@ -241,7 +241,7 @@ const COMMAND_USAGE: Partial<Record<Command, string>> = {
   embed: "Run `wazap embed download`",
   contacts: "Run `wazap contacts resync`",
   config:
-    "Run `wazap config`, `wazap config writes on|off`, `wazap config transcribe local|openai|off`, `wazap config recall local|off`, `wazap config webhook on|off|auth|no-auth|chats|tag|coalesce|retry-401|filter off`, `wazap config draft-context on|off`, or `wazap config send allow|deny <list>|open`",
+    "Run `wazap config`, `wazap config writes on|off`, `wazap config transcribe local|openai|off`, `wazap config recall local|off`, `wazap config visual local|off`, `wazap config webhook on|off|auth|no-auth|chats|tag|coalesce|retry-401|filter off`, `wazap config draft-context on|off`, or `wazap config send allow|deny <list>|open`",
   webhook: "Run `wazap webhook test`",
   account: ACCOUNT_USAGE,
   backup: BACKUP_USAGE,
@@ -334,7 +334,7 @@ export function indexDocumentsSetting(value: string | undefined): IndexDocuments
 
 /**
  * WAZAP_VISUAL_INDEX: opt-in local visual image indexing for `search_by_image`
- * (`off` by default; `local` uses the shared `vision-embed` helper).
+ * (`off` by default; `local` uses the `vision-embed` helper, compiled on first use on macOS).
  */
 export function visualIndexSetting(value: string | undefined): VisualIndexMode {
   const normalized = (value ?? "").trim().toLowerCase();

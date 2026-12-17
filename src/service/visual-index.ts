@@ -3,8 +3,8 @@
  * one account (WAZAP_VISUAL_INDEX=local).
  *
  * Indexes kept image originals (and preview-only images until an original is
- * kept or opened via `get_media`) in batches of 32 through the shared local
- * `vision-embed` binary. Off by default, and never downloads media on its own.
+ * kept or opened via `get_media`) in batches of 32 through the local
+ * `vision-embed` helper (visual.ts). Off by default, and never downloads media on its own.
  */
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -18,6 +18,7 @@ import { log, logError } from "../logger.js";
 import { normalizeTag, withoutPrivateQuote } from "../private-contacts.js";
 import {
   extractVisualBuffer,
+  VISUAL_HELPER_MISSING,
   visualAvailable,
   type VisualBackendInfo,
   type VisualBatchRunner,
@@ -107,7 +108,7 @@ export class AccountVisualIndex {
     if (visualAvailable(this.config.dataDir)) return true;
     if (!this.warnedMissing) {
       this.warnedMissing = true;
-      log("visual: WAZAP_VISUAL_INDEX=local is set but vision-embed was not found (install to ~/.local/bin/vision-embed or set VISION_EMBED_BIN)");
+      log(`visual: WAZAP_VISUAL_INDEX=local is set, but ${VISUAL_HELPER_MISSING}`);
     }
     return false;
   }
@@ -272,7 +273,7 @@ export class AccountVisualIndex {
         throw new WazapError(
           "SERVICE_ERROR",
           `Visual extractor failed: ${err instanceof Error ? err.message : String(err)}`,
-          "Ensure vision-embed is installed (~/.local/bin/vision-embed) and the file is a valid image"
+          "Check that the file is a valid image; on macOS the visual helper needs the Xcode Command Line Tools (`xcode-select --install`)"
         );
       }
 

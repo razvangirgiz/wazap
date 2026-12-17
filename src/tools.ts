@@ -514,6 +514,7 @@ function tool<S extends z.ZodRawShape>(def: {
   outputSchema?: z.ZodRawShape | z.ZodObject;
   write: boolean;
   changeFeed?: boolean;
+  visualIndex?: boolean;
   rate?: number;
   handler: (args: z.infer<z.ZodObject<S>>, ctx: ToolCtx) => Promise<ToolResult>;
 }): ToolDef {
@@ -1298,6 +1299,7 @@ const TOOLS: readonly ToolDef[] = [
 
   tool({
     name: "search_by_image",
+    visualIndex: true,
     title: "Search WhatsApp photos by image",
     description: `Find photos matching a query image (exact, resized, thumbnail, rotated, or visually similar like another angle of the same animal), with nearby context. Pass file_path or data_base64 (≤5 MB).`,
     schema: {
@@ -1944,8 +1946,8 @@ const TOOLS: readonly ToolDef[] = [
 ];
 
 export const TOOL_NAMES: readonly string[] = TOOLS.map((t) => t.name);
-/** What a session lists unless the user turned an opt-in tool on (WAZAP_CHANGE_FEED). */
-export const DEFAULT_TOOL_NAMES: readonly string[] = TOOLS.filter((t) => !t.changeFeed).map((t) => t.name);
+/** What a session lists unless the user turned an opt-in tool on (WAZAP_CHANGE_FEED, WAZAP_VISUAL_INDEX). */
+export const DEFAULT_TOOL_NAMES: readonly string[] = TOOLS.filter((t) => !t.changeFeed && !t.visualIndex).map((t) => t.name);
 
 /** A wait ends early on a cancelled call, and on a server shutting down, which still gets its answer. */
 function waitSignal(ctx: ToolCtx): { signal?: AbortSignal } {
