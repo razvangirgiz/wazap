@@ -336,6 +336,15 @@ export function indexDocumentsSetting(value: string | undefined): IndexDocuments
  * WAZAP_VISUAL_INDEX: opt-in local visual image indexing for `search_by_image`
  * (`off` by default; `local` uses the `vision-embed` helper, compiled on first use on macOS).
  */
+/**
+ * Whether image search is on: WAZAP_VISUAL_INDEX=local, with history kept
+ * (WAZAP_PERSIST_HISTORY), which the index lives in. Listing search_by_image,
+ * the larger request body and get_status all follow this, as indexing does.
+ */
+export function visualIndexOn(config: Pick<Config, "visualIndex" | "persistHistory">): boolean {
+  return config.visualIndex === "local" && config.persistHistory;
+}
+
 export function visualIndexSetting(value: string | undefined): VisualIndexMode {
   const normalized = (value ?? "").trim().toLowerCase();
   if (normalized === "" || normalized === "off" || normalized === "0" || normalized === "false") return "off";

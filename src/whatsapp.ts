@@ -566,6 +566,7 @@ export class WhatsAppService implements WhatsAppApi {
           this.docIndex.noteOpened(messageId, buffer, mime, filename);
           this.visualIndex.noteOpened(messageId, buffer, mime);
         },
+        onPreview: (messageId, path) => this.visualIndex.notePreview(messageId, path),
       },
       this.views,
       this.storage,

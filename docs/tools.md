@@ -649,7 +649,8 @@ directory's `bin/` with the Xcode Command Line Tools (`xcode-select --install`),
 and `wazap config visual local` refuses on a machine that cannot. Every session
 then lists `search_by_image`, text sessions and sessions without writes too.
 `wazap config visual off` takes it out of the list; what was indexed stays until
-its message goes.
+its message goes. With `WAZAP_PERSIST_HISTORY=0` it stays off: the index lives in
+the stored history.
 
 **What it indexes.** In the background, the photos wazap keeps
 ([kept media](data.md#kept-media)), their previews until the original is kept,

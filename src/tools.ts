@@ -1093,7 +1093,9 @@ const TOOLS: readonly ToolDef[] = [
           const resolved: string[] = [];
           let resolvedAccount: { id: string; wa: WhatsAppApi } | undefined;
           for (const entry of raw) {
-            const hit = await chatByName(entry, resolvedAccount?.id ?? args.account_id, outer);
+            // Once a name picked an account, the next names are looked up on that account, not the default one.
+            const lookup = resolvedAccount === undefined ? outer : { ...outer, wa: resolvedAccount.wa, accountId: resolvedAccount.id };
+            const hit = await chatByName(entry, resolvedAccount?.id ?? args.account_id, lookup);
             if (hit !== undefined) {
               if (resolvedAccount !== undefined && resolvedAccount.id !== hit.binding.id) {
                 throw new WazapError("INVALID_ID", "Chats in one search must belong to the same account.", "Pass chats from one account, or search each account separately with account_id");
@@ -1341,7 +1343,9 @@ const TOOLS: readonly ToolDef[] = [
           const resolved: string[] = [];
           let resolvedAccount: { id: string; wa: WhatsAppApi } | undefined;
           for (const entry of raw) {
-            const hit = await chatByName(entry, resolvedAccount?.id ?? given.account_id, outer);
+            // Once a name picked an account, the next names are looked up on that account, not the default one.
+            const lookup = resolvedAccount === undefined ? outer : { ...outer, wa: resolvedAccount.wa, accountId: resolvedAccount.id };
+            const hit = await chatByName(entry, resolvedAccount?.id ?? given.account_id, lookup);
             if (hit !== undefined) {
               if (resolvedAccount !== undefined && resolvedAccount.id !== hit.binding.id) {
                 throw new WazapError("INVALID_ID", "Chats in one search must belong to the same account.", "Pass chats from one account, or search each account separately with account_id");
@@ -1378,7 +1382,7 @@ const TOOLS: readonly ToolDef[] = [
       const scoped = chat_id !== undefined || chatIds !== undefined;
       const resolvedFrom = await resolveSenderFilter(wa, from);
       const sinceMs = given.since === undefined ? undefined : parseMoment(given.since, "since");
-      const untilMs = given.until === undefined ? undefined : parseMoment(given.until, "until");
+      const untilMs = given.until === undefined ? undefined : parseMoment(given.until, "until", true);
       if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
         throw new WazapError("INVALID_TIME", "since is after until.", "Swap them or widen the range");
       }

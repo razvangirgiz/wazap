@@ -13,7 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { visualIndexSetting } from "../dist/config.js";
+import { visualIndexOn, visualIndexSetting } from "../dist/config.js";
 import { scoreVisualCandidate } from "../dist/visual.js";
 import { WhatsAppService } from "../dist/whatsapp.js";
 import { connectedService, schemaCheckedTools } from "./helpers.mjs";
@@ -360,6 +360,10 @@ test("mergeTwin preserves media_visual from folded lid twin when survivor lacks 
     dims: 16,
     fullVec: v,
   });
+  // Searched once before the fold, so the fold must not leave the cache on the old message.
+  const before = db.visual.search({ model: MODEL, mode: "exact", dhash: "ff00ff00ff00ff00", fullVec: v, limit: 5 });
+  assert.equal(before.length, 1);
+  assert.equal(before[0].message.chatJid, lid);
   await db.learnLidPhone(lid, pn);
   const hits = db.visual.search({
     model: MODEL,
@@ -370,4 +374,125 @@ test("mergeTwin preserves media_visual from folded lid twin when survivor lacks 
   });
   assert.equal(hits.length, 1);
   assert.equal(hits[0].message.chatJid, pn);
+});
+
+test("hits a call may not show take no place in the limit: the ranking is read on until it fills", (t) => {
+  const { db } = openTemp(t);
+  const now = Date.now();
+  const v = unitVec(16, [1, 0, 0, 0]);
+  // The same photo four times: equal scores rank the newest first, so the three hidden ones come first.
+  for (const key of ["SHOWN", "HID1", "HID2", "HID3"]) {
+    db.messages.upsert({ chatJid: PEER, keyId: key, fromMe: false, ts: now - 1_000, type: "image", text: "[image]" });
+    db.visual.put({ sid: sid(false, PEER, key), model: MODEL, sourceKind: "original", sourceHash: key, dhash: "ff00ff00ff00ff00", dims: 16, fullVec: v });
+  }
+  const query = { model: MODEL, mode: "exact", dhash: "ff00ff00ff00ff00", fullVec: v, limit: 1 };
+  let refused = 0;
+  const hits = db.visual.search({ ...query, accept: (m) => (m.keyId === "SHOWN" ? true : (refused++, false)) });
+  assert.deepEqual(hits.map((h) => h.message.keyId), ["SHOWN"]);
+  assert.equal(refused, 3);
+  assert.equal(db.visual.search(query).length, 1, "without accept the limit still holds");
+});
+
+test("search_by_image is on only with history kept, which the index lives in", () => {
+  assert.equal(visualIndexOn({ visualIndex: "local", persistHistory: true }), true);
+  assert.equal(visualIndexOn({ visualIndex: "local", persistHistory: false }), false);
+  assert.equal(visualIndexOn({ visualIndex: "off", persistHistory: true }), false);
+});
+
+function visualService(t, prefix, config = {}) {
+  const fx = connectedService(WhatsAppService, { prefix, id: ME, name: "Owner", config: { persistHistory: true, visualIndex: "local", ...config } });
+  t.after(() => fx.svc.stop());
+  fx.svc.visualIndex.paceMs = 0;
+  return fx;
+}
+
+const INFO = { version: "1.0.0", backend: "test", model: MODEL, dims: 16, quant: "int8", phash: "dhash64", animals: true };
+
+test("a helper that cannot start is asked once, not once per photo, and the photos wait for the backlog", async (t) => {
+  const { svc } = visualService(t, "wazap-vis-retry-");
+  let probes = 0;
+  svc.visualInfoRunner = async () => {
+    probes++;
+    throw new Error("swiftc: no such file");
+  };
+  svc.visualBatchRunner = async () => assert.fail("nothing is extracted while the helper cannot start");
+  const keptDir = join(svc.config.dataDir, "accounts", "default", "kept");
+  mkdirSync(keptDir, { recursive: true });
+  for (const [key, file] of [["R1", "1700000000000-1234abcd.jpeg"], ["R2", "1700000000001-2345bcde.jpeg"]]) {
+    writeFileSync(join(keptDir, file), Buffer.from(key));
+    svc.db.messages.upsert({ chatJid: PEER, keyId: key, fromMe: false, ts: Date.now() - 1_000, type: "image", text: "[image]" });
+    svc.visualIndex.noteKept(sid(false, PEER, key), join(keptDir, file));
+    await svc.visualIndexIdle();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await svc.visualIndexIdle();
+  assert.equal(probes, 1, "the second photo found the helper resting and asked nothing");
+  svc.visualIndex.noteOpened(sid(false, PEER, "R1"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]), "image/jpeg");
+  await svc.visualIndexIdle();
+  assert.equal(probes, 1, "an opened photo waits too");
+});
+
+test("a preview made after the backlog scan is indexed at once", async (t) => {
+  const { svc } = visualService(t, "wazap-vis-preview-");
+  const v = unitVec(16, [1, 0, 0, 0]);
+  svc.visualInfoRunner = async () => INFO;
+  const extracted = [];
+  svc.visualBatchRunner = async (paths) => {
+    extracted.push(...paths);
+    return paths.map((p) => ({ path: p, ok: true, model: MODEL, dims: 16, dhash: "aabbccddeeff0011", fullVec: v }));
+  };
+  svc.visualIndex.boot();
+  await svc.visualIndexIdle();
+  const key = "PV1";
+  svc.db.messages.upsert({ chatJid: PEER, keyId: key, fromMe: false, ts: Date.now() - 1_000, type: "image", text: "[image]" });
+  const previews = join(svc.config.dataDir, "accounts", "default", "previews");
+  mkdirSync(previews, { recursive: true });
+  const path = join(previews, "preview-pv1.jpg");
+  writeFileSync(path, Buffer.from("preview"));
+  svc.db.messages.setMedia(sid(false, PEER, key), "preview", path);
+  svc.visualIndex.notePreview(sid(false, PEER, key), path);
+  await svc.visualIndexIdle();
+  assert.deepEqual(extracted, [path]);
+  assert.equal(svc.db.visual.has(sid(false, PEER, key), MODEL, "preview"), true);
+});
+
+test("search_by_image naming a #private sender with from keeps another #private person's quote without words", async (t) => {
+  const { svc, sock } = visualService(t, "wazap-vis-quote-");
+  const ANA = "40700000002@s.whatsapp.net";
+  const DAN = "40700000003@s.whatsapp.net";
+  const GROUP = "120363000000000001@g.us";
+  const v = unitVec(16, [1, 0, 0, 0]);
+  svc.visualInfoRunner = async () => INFO;
+  svc.visualQueryRunner = async (p) => ({ path: p, ok: true, model: MODEL, dims: 16, dhash: "ff00ff00ff00ff00", dhashRot: ["ff00ff00ff00ff00"], fullVec: v });
+  sock.ev.emit("contacts.upsert", [{ id: ANA, name: "Ana" }, { id: DAN, name: "Dan" }]);
+  sock.ev.emit("chats.upsert", [{ id: GROUP, name: "Echipa" }]);
+  sock.ev.emit("messages.upsert", {
+    type: "notify",
+    messages: [
+      {
+        key: { remoteJid: GROUP, fromMe: false, id: "PHOTO1", participant: ANA },
+        message: {
+          imageMessage: {
+            mimetype: "image/jpeg",
+            fileLength: 4,
+            caption: "uite",
+            contextInfo: { stanzaId: "Q1", participant: DAN, quotedMessage: { conversation: "diagnosticul meu, pe scurt" } },
+          },
+        },
+        messageTimestamp: Math.floor(Date.now() / 1000) - 60,
+      },
+    ],
+  });
+  svc.db.identity.updateFields(ANA, { addTags: ["private"] });
+  svc.db.identity.updateFields(DAN, { addTags: ["private"] });
+  svc.db.visual.put({ sid: sid(false, GROUP, "PHOTO1"), model: MODEL, sourceKind: "original", sourceHash: "q", dhash: "ff00ff00ff00ff00", dims: 16, fullVec: v });
+
+  const { call } = schemaCheckedTools(svc, { allowWrite: false, visualIndex: true });
+  const result = await call("search_by_image", { data_base64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"), from: ANA, include_context: false });
+  assert.equal(result.isError, undefined);
+  assert.equal(result.structuredContent.count, 1);
+  const hit = result.structuredContent.messages[0];
+  assert.equal(hit.quoted.sender, DAN);
+  assert.equal(hit.quoted.text, "[private]");
+  assert.ok(!JSON.stringify(result).includes("diagnosticul"), "Dan's words appear nowhere");
 });

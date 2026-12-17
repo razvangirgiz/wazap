@@ -56,6 +56,8 @@ export interface VisualQueryInput extends MessageFilter {
   fullVec: Int8Array;
   animalVec?: Int8Array;
   limit: number;
+  /** Whether a ranked hit may be shown; a refused one takes no place in `limit` (#private, #no-catchup, stories). */
+  accept?: (message: StoredMessage) => boolean;
 }
 
 export interface VisualDbHit {
@@ -85,6 +87,9 @@ function asInt8(bytes: Uint8Array): Int8Array {
   return new Int8Array(copy.buffer);
 }
 
+/** Ranked hits read per query when some may be refused (#private, #no-catchup, stories). */
+const VISUAL_PAGE = 60;
+
 function asUint8(vec: Int8Array): Uint8Array {
   return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
 }
@@ -94,7 +99,7 @@ function round4(n: number): number {
 }
 
 export class VisualIndex {
-  private cache: { model: string; count: number; latest: number; rows: CachedRow[] } | null = null;
+  private cache: { model: string; count: number; latest: number; ids: number; rows: CachedRow[] } | null = null;
 
   constructor(
     private readonly c: Connection,
@@ -262,15 +267,17 @@ export class VisualIndex {
   }
 
   private loadCache(model: string): CachedRow[] {
-    const sig = this.c.get<{ n: number; latest: number }>(
-      "SELECT count(*) AS n, coalesce(max(updated_at), 0) AS latest FROM media_visual WHERE model = ? AND dims > 0",
+    // The sum of message ids changes when a chat fold moves a row to another message, which keeps count and times.
+    const sig = this.c.get<{ n: number; latest: number; ids: number }>(
+      "SELECT count(*) AS n, coalesce(max(updated_at), 0) AS latest, coalesce(sum(message_id), 0) AS ids FROM media_visual WHERE model = ? AND dims > 0",
       model
     )!;
     if (
       this.cache !== null &&
       this.cache.model === model &&
       this.cache.count === sig.n &&
-      this.cache.latest === sig.latest
+      this.cache.latest === sig.latest &&
+      this.cache.ids === sig.ids
     ) {
       return this.cache.rows;
     }
@@ -296,7 +303,7 @@ export class VisualIndex {
         sourceKind: (row.source_kind === "preview" || row.source_kind === "opened" ? row.source_kind : "original"),
       });
     }
-    this.cache = { model, count: sig.n, latest: sig.latest, rows };
+    this.cache = { model, count: sig.n, latest: sig.latest, ids: sig.ids, rows };
     return rows;
   }
 
@@ -386,23 +393,29 @@ export class VisualIndex {
 
     if (scored.length === 0) return [];
     scored.sort((a, b) => b.rankScore - a.rankScore || b.messageId - a.messageId);
-    const top = scored.slice(0, Math.max(1, Math.min(60, input.limit)));
-    const byId = new Map(this.messages.byIds(top.map((item) => item.messageId)).map((m) => [m.id, m]));
+    const limit = Math.max(1, Math.min(60, input.limit));
 
+    // Down the ranking a page at a time until `limit` hits are shown: a refused hit takes no place.
     const hits: VisualDbHit[] = [];
-    for (const item of top) {
-      const message = byId.get(item.messageId);
-      if (message === undefined) continue;
-      hits.push({
-        message,
-        matchKind: item.matchKind,
-        score: round4(item.score),
-        fullSimilarity: round4(item.fullSim),
-        ...(item.animalSim === undefined ? {} : { animalSimilarity: round4(item.animalSim) }),
-        hamming: item.hamming,
-        sourceKind: item.sourceKind,
-        rankScore: item.rankScore,
-      });
+    for (let at = 0; at < scored.length && hits.length < limit; at += VISUAL_PAGE) {
+      const page = scored.slice(at, at + VISUAL_PAGE);
+      const byId = new Map(this.messages.byIds(page.map((item) => item.messageId)).map((m) => [m.id, m]));
+      for (const item of page) {
+        const message = byId.get(item.messageId);
+        if (message === undefined) continue;
+        if (input.accept !== undefined && !input.accept(message)) continue;
+        hits.push({
+          message,
+          matchKind: item.matchKind,
+          score: round4(item.score),
+          fullSimilarity: round4(item.fullSim),
+          ...(item.animalSim === undefined ? {} : { animalSimilarity: round4(item.animalSim) }),
+          hamming: item.hamming,
+          sourceKind: item.sourceKind,
+          rankScore: item.rankScore,
+        });
+        if (hits.length >= limit) break;
+      }
     }
     return hits;
   }

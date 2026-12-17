@@ -10,7 +10,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { isInitializeRequest, LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import type { Request, Response, NextFunction } from "express";
 import type { AccountBinding, AccountSource } from "./account-hub.js";
-import { WAZAP_VERSION, paths, writesHints, type Config } from "./config.js";
+import { WAZAP_VERSION, paths, visualIndexOn, writesHints, type Config } from "./config.js";
 import { answerFormatFor, possibleFormats, type AnswerFormat, type CredentialKind } from "./client-name.js";
 import { APPROVE_PATH, OAUTH_SCOPES, WazapOAuthProvider } from "./oauth.js";
 import { loadSkills, registerSkillPrompts, skillInstructions } from "./skills.js";
@@ -137,7 +137,7 @@ interface SessionShape {
 
 function sessionShape(hub: AccountSource, config: Config, allowWrite: boolean, allowLocalFiles: boolean, format: AnswerFormat): SessionShape {
   const writes = allowWrite && !config.readOnly && anyAccountAllowsWrites(hub);
-  return shapeFor(writes, !allowLocalFiles, namedAccounts(hub), format, config.changeFeed === "on", config.visualIndex === "local");
+  return shapeFor(writes, !allowLocalFiles, namedAccounts(hub), format, config.changeFeed === "on", visualIndexOn(config));
 }
 
 /**
@@ -811,7 +811,9 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
   const canSendLargeBody = (req: Request): boolean => {
     const authed = req as AuthedRequest;
     if (authed.mcpWrite === true) return true;
-    return config.visualIndex === "local" && authed.sessionOwner !== undefined && authed.sessionOwner !== ANONYMOUS_OWNER;
+    // Image search's data_base64 is the only query a remote or anonymous session has (file_path is refused there).
+    // Anonymous access answers loopback Hosts only, so it is this machine, like a token.
+    return visualIndexOn(config) && authed.sessionOwner !== undefined;
   };
   const tooLarge = (req: Request, res: Response): void => {
     const write = (req as AuthedRequest).mcpWrite === true;

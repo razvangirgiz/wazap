@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { AccountPaths, Config } from "../config.js";
+import { visualIndexOn, type AccountPaths, type Config } from "../config.js";
 import type { AccountDb, StoredMessage, VisualEntryInput, VisualSourceKind } from "../db/index.js";
 import { WazapError } from "../errors.js";
 import { STATUS_JID } from "../ids.js";
@@ -44,6 +44,8 @@ const PREVIEW_NAME = /^[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]{2,239}$/;
 const VISUAL_BATCH = 32;
 const STOP_WAIT_MS = 3_000;
 const DEFAULT_PACE_MS = 50;
+/** How long a helper that failed to start is left alone before it is asked again. */
+const HELPER_RETRY_MS = 10 * 60_000;
 const STATUS_CACHE_TTL_MS = 10_000;
 const MAX_VISUAL_LIMIT = 30;
 const MAX_QUERY_FILE_BYTES = 25 * 1024 * 1024;
@@ -86,6 +88,10 @@ export class AccountVisualIndex {
   private activeAbort: AbortController | null = null;
   private readonly openedTasks = new Map<string, { abort: AbortController; done: Promise<void> }>();
   private activeModel: string | null = null;
+  /** Until when a helper that failed to start is not asked again (Date.now() ms); 0 when it is fine. */
+  private retryAt = 0;
+  /** Work came in while the helper was failing: the backlog scan picks it up once it may be asked again. */
+  private backlogAfterRetry = false;
   private cachedStats: { at: number; status: VisualStatus } | null = null;
   /** Delay between batches so visual indexing stays polite on CPU; tests set 0. */
   paceMs = DEFAULT_PACE_MS;
@@ -99,7 +105,7 @@ export class AccountVisualIndex {
   ) {}
 
   get enabled(): boolean {
-    return this.config.visualIndex === "local" && this.config.command === "serve" && this.config.persistHistory;
+    return visualIndexOn(this.config) && this.config.command === "serve";
   }
 
   private available(): boolean {
@@ -122,14 +128,26 @@ export class AccountVisualIndex {
 
   private async resolveModel(signal?: AbortSignal): Promise<string | null> {
     if (this.activeModel !== null) return this.activeModel;
+    if (Date.now() < this.retryAt) return null;
     try {
       const info: VisualBackendInfo = await this.host.infoRunner()(signal);
       this.activeModel = info.model;
       return info.model;
     } catch (err) {
-      if (!isAborted(err)) logError("visual", err);
+      if (!isAborted(err)) {
+        logError("visual", err);
+        // A helper that cannot start is asked again only after a pause, not once per photo that arrives.
+        this.retryAt = Date.now() + HELPER_RETRY_MS;
+      }
       return null;
     }
+  }
+
+  /** While the helper is failing, new work waits for the backlog scan instead of queueing. */
+  private waiting(): boolean {
+    if (Date.now() >= this.retryAt) return false;
+    this.backlogAfterRetry = true;
+    return true;
   }
 
   /** Called once after storage and kept-media boot: schedules backlog visual indexing, newest first. */
@@ -141,15 +159,23 @@ export class AccountVisualIndex {
 
   /** A kept image original was just stored: enqueue it ahead of older backlog items. */
   noteKept(sid: string, path: string): void {
-    if (!this.available() || this.queued.has(sid)) return;
+    if (!this.available() || this.waiting() || this.queued.has(sid)) return;
     this.queued.add(sid);
     this.queue.unshift({ sid, kind: "original", path });
     this.kick();
   }
 
+  /** A photo's preview was just made (read_messages): index it until its original is kept or opened. */
+  notePreview(sid: string, path: string): void {
+    if (!this.available() || this.waiting() || this.queued.has(sid)) return;
+    this.queued.add(sid);
+    this.queue.push({ sid, kind: "preview", path });
+    this.kick();
+  }
+
   /** An image was opened on demand (get_media): index it visually if not yet indexed as original/opened. */
   noteOpened(sid: string, buffer: Buffer, mime: string): void {
-    if (!this.available() || !/^image\//i.test(mime) || /^image\/svg/i.test(mime)) return;
+    if (!this.available() || this.waiting() || !/^image\//i.test(mime) || /^image\/svg/i.test(mime)) return;
     if (this.openedTasks.has(sid)) return;
     const abort = new AbortController();
     const done = (async () => {
@@ -194,7 +220,7 @@ export class AccountVisualIndex {
     const db = this.host.readyDb();
     const counts = db !== null && db.isOpen ? db.visual.stats(this.activeModel ?? undefined) : null;
     const ready = this.host.customRunner() || visualAvailable(this.config.dataDir);
-    const enabled = this.config.visualIndex === "local";
+    const enabled = visualIndexOn(this.config);
     const state: VisualStatus["state"] = !enabled
       ? "off"
       : !ready
@@ -300,41 +326,38 @@ export class AccountVisualIndex {
 
       const db = this.host.db();
       const stats = db.visual.stats(extracted.model);
-      const widen = (people !== null && author === undefined) || noCatchup !== null;
-      const rawHits = db.visual.search({
+      // Refused hits are counted here and take no place in the limit (db.visual.search keeps reading down the ranking).
+      let privateOmitted = 0;
+      let noCatchupOmitted = 0;
+      const noCatchupChatIds = new Set<number>();
+      const accept = (message: StoredMessage): boolean => {
+        if (message.chatJid === STATUS_JID) return false;
+        if (people !== null && author === undefined && people.message(message)) {
+          privateOmitted++;
+          return false;
+        }
+        if (noCatchup !== null && noCatchup.chatIds.has(message.chatId)) {
+          noCatchupOmitted++;
+          noCatchupChatIds.add(message.chatId);
+          return false;
+        }
+        return true;
+      };
+      const kept = db.visual.search({
         model: extracted.model,
         mode,
         dhash: extracted.dhash ?? "",
         ...(extracted.dhashRot === undefined ? {} : { dhashRot: extracted.dhashRot }),
         fullVec: extracted.fullVec,
         ...(extracted.animalVec === undefined ? {} : { animalVec: extracted.animalVec }),
-        limit: widen ? Math.min(60, boundedLimit * 3) : boundedLimit,
+        limit: boundedLimit,
+        accept,
         ...(scopes !== undefined ? { chats: scopes } : scope === undefined ? {} : { chat: scope }),
         ...(from === undefined ? {} : { from }),
         ...(opts.tag === undefined ? {} : { tag: normalizeTag(opts.tag) }),
         ...(opts.sinceMs === undefined ? {} : { since: opts.sinceMs }),
         ...(opts.untilMs === undefined ? {} : { until: opts.untilMs }),
       });
-
-      const kept: typeof rawHits = [];
-      let privateOmitted = 0;
-      let noCatchupOmitted = 0;
-      const noCatchupChatIds = new Set<number>();
-
-      for (const hit of rawHits) {
-        if (hit.message.chatJid === STATUS_JID) continue;
-        if (people !== null && author === undefined && people.message(hit.message)) {
-          privateOmitted++;
-          continue;
-        }
-        if (noCatchup !== null && noCatchup.chatIds.has(hit.message.chatId)) {
-          noCatchupOmitted++;
-          noCatchupChatIds.add(hit.message.chatId);
-          continue;
-        }
-        kept.push(hit);
-        if (kept.length >= boundedLimit) break;
-      }
 
       const noCatchupNames =
         noCatchupOmitted > 0 && noCatchup !== null
@@ -343,7 +366,8 @@ export class AccountVisualIndex {
 
       const renderedViews = this.views
         .viewsOfStored(kept.map((hit) => hit.message))
-        .map((view) => (people !== null && author === undefined ? withoutPrivateQuote(view, people, author) : view));
+        // As search does: a quote by another #private person keeps no words, even when `from` names one of them.
+        .map((view) => (people === null ? view : withoutPrivateQuote(view, people, author)));
       const messages: VisualHit[] = kept.map((hit, i) => ({
         message: renderedViews[i]!,
         match_kind: hit.matchKind,
@@ -364,7 +388,7 @@ export class AccountVisualIndex {
       }
 
       const indexState: VisualStatus["state"] =
-        this.config.visualIndex !== "local"
+        !visualIndexOn(this.config)
           ? "off"
           : stats.pending > 0
             ? "indexing"
@@ -376,7 +400,7 @@ export class AccountVisualIndex {
         ...(contexts === undefined || contexts.length === 0 ? {} : { contexts }),
         ...(extracted.animalLabel === undefined ? {} : { query_animal: extracted.animalLabel }),
         index: {
-          enabled: this.config.visualIndex === "local",
+          enabled: visualIndexOn(this.config),
           state: indexState,
           model: extracted.model,
           indexed: stats.indexed,
@@ -391,7 +415,11 @@ export class AccountVisualIndex {
   }
 
   private kick(): void {
-    if (this.worker !== null || this.stopping || this.host.stopped()) return;
+    if (this.worker !== null || this.stopping || this.host.stopped() || Date.now() < this.retryAt) return;
+    if (this.backlogAfterRetry) {
+      this.backlogAfterRetry = false;
+      this.backlogPending = true;
+    }
     this.worker = this.drain()
       .catch((err: unknown) => logError("visual", err))
       .finally(() => {
@@ -408,6 +436,10 @@ export class AccountVisualIndex {
     try {
       const model = await this.resolveModel(abort.signal);
       if (model === null) {
+        // Nothing can be indexed now: what was queued is left to the backlog scan, which finds every image not yet indexed.
+        if (this.queue.length > 0 || this.backlogPending) this.backlogAfterRetry = true;
+        this.queue.length = 0;
+        this.queued.clear();
         this.backlogPending = false;
         return;
       }

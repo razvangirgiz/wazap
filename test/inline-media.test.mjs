@@ -153,7 +153,7 @@ function post(base, token, { body, length = body.length, chunked = false, held =
     const req = request(`${base}/mcp`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${token}`,
+        ...(token === null ? {} : { authorization: `Bearer ${token}` }),
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
         ...(chunked ? { "transfer-encoding": "chunked" } : { "content-length": String(length) }),
@@ -239,4 +239,28 @@ test("when visualIndex is local, an authenticated read-only credential may send 
   const ans = await post(base, "synthetic-reader", { body: huge });
   assert.equal(ans.status, 413);
   assert.match(JSON.parse(ans.text).error.message, /search_by_image's data_base64 at its 5 MB/);
+});
+
+test("when visualIndex is local, an anonymous loopback session may send a declared body up to 8 MiB too: data_base64 is its only query", async (t) => {
+  const { svc } = setup(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const port = await startHttpEndpoint(asToolSource(svc), { ...svc.config, readOnly: true, visualIndex: "local", persistHistory: true }, {
+    host: "127.0.0.1",
+    port: 0,
+    openRead: true,
+    signal: stop.signal,
+    credentials: [],
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const big = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x".repeat(MCP_BODY_MAX_BYTES * 2), version: "1" } } }));
+  assert.equal((await post(base, null, { body: big })).status, 200, "an anonymous loopback body passes 100 KiB with image search on");
+  const off = await startHttpEndpoint(asToolSource(svc), { ...svc.config, readOnly: true, visualIndex: "local", persistHistory: false }, {
+    host: "127.0.0.1",
+    port: 0,
+    openRead: true,
+    signal: stop.signal,
+    credentials: [],
+  });
+  assert.equal((await post(`http://127.0.0.1:${off}`, null, { body: big })).status, 413, "with history off image search is off, and so is the larger body");
 });
