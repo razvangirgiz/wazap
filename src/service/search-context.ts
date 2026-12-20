@@ -13,10 +13,13 @@ import {
   type StoredMessage,
   type HybridHit,
 } from "../db/index.js";
-import { QUERY_STOPWORDS } from "../db/vectors.js";
+import { answerSignals, lengthWeight } from "../search-signals.js";
+import { family } from "../search-vocabulary.js";
+import { QUERY_STOPWORDS, searchWordForms } from "../db/vectors.js";
 import { withoutPrivateQuote, type NoCatchupChats, type PrivatePeople } from "../private-contacts.js";
-import { contentTokens } from "../search-query.js";
+import { contentTokens, questionParts, simplifyQuestion } from "../search-query.js";
 import type { SearchContext, SearchOptions } from "../wa-types.js";
+import type { RecallSettings } from "../recall/types.js";
 import type { MessageViews } from "./views.js";
 import type { AccountIdentity } from "./identity.js";
 import { isFirstName, splitFoldedWords } from "../db/names.js";
@@ -28,12 +31,14 @@ export const LATER_SCAN = 200;
 export const LATER_SHOWN = 2;
 /** Words every chat repeats: sharing them says nothing about sharing a subject. */
 const CHAT_FILLER = new Set(
-  "buna ziua seara dimineata salut hello multumesc mersi maine astazi acum bine poate foarte doar mult inca deja atunci toate totul vreau trebuie putem thanks thank okay today tomorrow just like will".split(" ")
+  "buna ziua seara dimineata salut hello multumesc mersi maine astazi acum bine poate foarte doar mult inca deja atunci toate totul vreau trebuie putem thanks thank okay today tomorrow just like will".split(
+    " "
+  )
 );
 const CONTEXT_TEXT_CHARS = 600;
 const NAME_PREPOSITIONS = new Set(["pentru", "lui", "pe", "cu", "despre", "for", "about"]);
 const TEMPORAL_NAMES = new Set(
-  "january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday ianuarie februarie martie aprilie mai iunie iulie august septembrie octombrie noiembrie decembrie luni marti miercuri joi vineri sambata duminica".split(
+  "january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday ianuarie februarie martie aprilie mai iunie iulie august septembrie octombrie noiembrie decembrie luni marti miercuri joi vineri sambata duminica lundi mardi mercredi jeudi vendredi samedi dimanche janvier fevrier mars avril juin juillet aout septembre octobre novembre decembre montag dienstag mittwoch donnerstag freitag samstag sonntag januar februar marz april mai juni juli august september oktober november dezember".split(
     " "
   )
 );
@@ -49,8 +54,8 @@ function hasSurrogate(s: string): boolean {
 }
 
 function messageBodyText(m: StoredMessage): string {
-  if (m.transcript === null && m.ocrText === null && m.docText === null) return m.text ?? "";
-  return `${m.text ?? ""}\n${m.transcript ?? ""}\n${m.ocrText ?? ""}\n${m.docText ?? ""}`;
+  if (m.transcript === null && m.ocrText === null && m.docText === null && m.mapText == null) return m.text ?? "";
+  return `${m.text ?? ""}\n${m.transcript ?? ""}\n${m.ocrText ?? ""}\n${m.docText ?? ""}\n${m.mapText ?? ""}`;
 }
 
 /** Only the named author's private words are authorized by a from filter. */
@@ -62,6 +67,44 @@ export function allowedContext(
   return (
     people === null || !people.message(message) || (message.senderId !== null && authorIds.includes(message.senderId))
   );
+}
+
+const TOPIC_DAYS_MS = 31 * 86400_000;
+const REMINDER = /\b(?:nu uit\w*|sa ti amintesti|reamintesc|reminder|remember to|don.t forget|n.oublie\w*|rappel)\b/;
+const REFERENCE = /\b(?:astea|acestea|asteia|aici|acesta|asta|pozele|these|those|this one|ceux.ci|celles.ci)\b/;
+
+function reminder(message: StoredMessage): boolean {
+  return REMINDER.test(foldText(message.text ?? ""));
+}
+function photo(message: StoredMessage): boolean {
+  return (
+    message.type === "image" ||
+    message.type === "album" ||
+    (message.type === "system" && message.text?.startsWith("[album") === true)
+  );
+}
+// A short reference belongs to a visible caption, never to an inferred
+// identity. Require the exact code, including case, and explicit reminder wording.
+function references(row: StoredMessage): string[] {
+  return (row.text?.match(/\b[A-Z][A-Z0-9]{2,9}\b/g) ?? [])
+    .filter((code) => !["THE", "AND", "FOR", "EUR", "RON", "USD", "OKAY", "WWW", "HTTP", "HTTPS"].includes(code))
+    .slice(0, 2);
+}
+function byReference(
+  db: AccountDb,
+  anchor: StoredMessage,
+  code: string,
+  since: number,
+  until: number
+): StoredMessage[] {
+  if (since > until) return [];
+  return db.search
+    .text({ query: code, chat: anchor.chatJid, since, until, limit: 12, scanCap: 4000 })
+    .items.filter((row) => row.chatJid === anchor.chatJid && references(row).includes(code));
+}
+function matchesSubject(subject: ReadonlySet<string>, candidate: ReadonlySet<string>): boolean {
+  for (const word of candidate) if (word.length >= 5 && subject.has(word)) return true;
+  return false;
 }
 
 export function contextRows(
@@ -83,23 +126,111 @@ export function contextRows(
   // source still has to be visible, in the same chat and inside explicit dates.
   if (message.quotedSid !== null) {
     const quoted = db.messages.get(message.quotedSid, light ? { light: true } : undefined);
-    if (
-      quoted !== null &&
-      quoted.chatJid === message.chatJid &&
-      !rows.some((row) => row.id === quoted.id) &&
-      quoted.ts >= (opts.sinceMs ?? 0) &&
-      quoted.ts <= (opts.untilMs ?? Number.MAX_SAFE_INTEGER)
-    )
-      rows.push(quoted);
+    if (quoted !== null && quoted.chatJid === message.chatJid && !rows.some((row) => row.id === quoted.id)) rows.push(quoted);
   }
-  return rows.filter((row) => allowedContext(row, people, authorIds)).sort((a, b) => a.id - b.id);
+  // IDs order a second by insertion, so an older ID can still be after
+  // a millisecond cutoff. Recheck both bounds on every extension.
+  const visible = (row: StoredMessage) =>
+    row.ts >= (opts.sinceMs ?? 0) &&
+    row.ts <= (opts.untilMs ?? Number.MAX_SAFE_INTEGER) &&
+    allowedContext(row, people, authorIds);
+  const local = rows.filter(visible);
+  const ids = new Set(local.map((row) => row.id));
+  const add = (row: StoredMessage) => {
+    if (!ids.has(row.id) && visible(row)) {
+      local.push(row);
+      ids.add(row.id);
+    }
+  };
+  // Only extend the visible slice across the same author's contiguous album.
+  // Never hop over an unrelated or hidden message to assemble a narrative.
+  if ((photo(message) || REFERENCE.test(foldText(message.text ?? ""))) && local.some(photo)) {
+    const adjacent = (row: StoredMessage) =>
+      row.fromMe === message.fromMe &&
+      row.senderId === message.senderId &&
+      Math.abs(message.ts - row.ts) <= 120_000 &&
+      visible(row);
+    const previous = db.messages.chatPage(message.chatJid, {
+      before: message.id,
+      since: Math.max(opts.sinceMs ?? 0, message.ts - 120_000),
+      limit: 12,
+      light,
+    }).items;
+    for (const row of previous) {
+      if (!adjacent(row) || !photo(row)) break;
+      add(row);
+    }
+    if (photo(message)) {
+      const following = db.messages.chatPageForward(message.chatJid, {
+        after: message.id,
+        until: Math.min(opts.untilMs ?? message.ts + 120_000, message.ts + 120_000),
+        limit: 12,
+        light,
+      }).items;
+      for (const row of following) {
+        if (!adjacent(row)) break;
+        if (!photo(row)) {
+          if (REFERENCE.test(foldText(row.text ?? ""))) add(row);
+          break;
+        }
+        add(row);
+      }
+    }
+  }
+  // An explicit reminder can refer to the wording visible only in an earlier photo.
+  if (!light && reminder(message)) {
+    for (const code of references(message)) {
+      const caption = byReference(
+        db,
+        message,
+        code,
+        Math.max(opts.sinceMs ?? 0, message.ts - TOPIC_DAYS_MS),
+        message.ts - 1
+      ).find(
+        (row) =>
+          visible(row) &&
+          row.senderId === message.senderId &&
+          row.fromMe === message.fromMe &&
+          REFERENCE.test(foldText(row.text ?? ""))
+      );
+      if (!caption) continue;
+      const precedingImages = db.messages.chatPage(message.chatJid, {
+        before: caption.id,
+        since: Math.max(opts.sinceMs ?? 0, caption.ts - 120_000),
+        limit: 8,
+      }).items;
+      if (!precedingImages[0] || !photo(precedingImages[0])) continue;
+      for (const row of precedingImages) {
+        if (!photo(row) || row.senderId !== caption.senderId || row.fromMe !== caption.fromMe || !visible(row)) break;
+        add(row);
+      }
+      add(caption);
+      break;
+    }
+    const terms = subjectStems(message);
+    const preceding = db.messages.chatPage(message.chatJid, {
+      before: message.id,
+      since: Math.max(opts.sinceMs ?? 0, message.ts - TOPIC_DAYS_MS),
+      limit: LATER_SCAN,
+      light: true,
+    }).items;
+    const source = preceding.find(
+      (row) => photo(row) && row.ocrText && visible(row) && matchesSubject(terms, subjectStems(row))
+    );
+    if (source) {
+      const full = db.messages.get(source.sid);
+      if (full !== null) add(full);
+    }
+  }
+  return local.sort((a, b) => a.id - b.id);
 }
 
 /** A message's subject words, each cut to five letters: Romanian and English endings move, the start of a word seldom does. */
-function subjectStems(message: StoredMessage): Set<string> {
+function subjectStems(message: StoredMessage, skipDates = false): Set<string> {
   const stems = new Set<string>();
   const folded = foldText(messageBodyText(message));
   for (const word of splitFoldedWords(folded)) {
+    if (skipDates && (TEMPORAL_NAMES.has(word) || /^\d+$/.test(word))) continue;
     if (word.length < 4 || QUERY_STOPWORDS.has(word) || CHAT_FILLER.has(word)) continue;
     if (hasSurrogate(word)) {
       const cps = [...word];
@@ -139,7 +270,46 @@ export function laterRows(
   light = false
 ): StoredMessage[] {
   const subject = stemsFor(anchor);
-  if (subject.size < 2) return [];
+  const mediaSubject = new Set<string>();
+  if (photo(anchor) || REFERENCE.test(foldText(anchor.text ?? ""))) {
+    for (const row of window) {
+      if (
+        photo(row) &&
+        row.ocrText &&
+        row.senderId === anchor.senderId &&
+        row.fromMe === anchor.fromMe &&
+        Math.abs(row.ts - anchor.ts) <= 120_000
+      ) {
+        for (const word of stemsFor(row)) mediaSubject.add(word);
+      }
+    }
+  }
+  const referenceHits: StoredMessage[] = [];
+  if (mediaSubject.size) {
+    const caption = window.find(
+      (row) =>
+        row.fromMe === anchor.fromMe &&
+        row.senderId === anchor.senderId &&
+        Math.abs(anchor.ts - row.ts) <= 120_000 &&
+        REFERENCE.test(foldText(row.text ?? "")) &&
+        references(row).length
+    );
+    if (caption) {
+      for (const code of references(caption)) {
+        for (const row of byReference(
+          db,
+          anchor,
+          code,
+          anchor.ts + 1,
+          Math.min(opts.untilMs ?? Infinity, anchor.ts + TOPIC_DAYS_MS)
+        )) {
+          if (row.fromMe === anchor.fromMe && row.senderId === anchor.senderId && reminder(row))
+            referenceHits.push(row);
+        }
+      }
+    }
+  }
+  if (subject.size < 2 && mediaSubject.size === 0) return [];
   const authorIds = author === undefined ? [] : db.identity.contactIdsOf(author);
   const shown = new Set(window.map((row) => row.id));
   const pool =
@@ -151,13 +321,37 @@ export function laterRows(
       ...(light ? { light: true } : {}),
     });
   const picked: StoredMessage[] = [];
-  for (const row of pool) {
+  // A busy conversation's newest page may start long after the event.
+  const forward =
+    mediaSubject.size && pool.length >= LATER_SCAN
+      ? db.messages
+          .chatPageForward(anchor.chatJid, {
+            after: anchor.id,
+            since: Math.max(opts.sinceMs ?? 0, anchor.ts),
+            until: Math.min(opts.untilMs ?? anchor.ts + TOPIC_DAYS_MS, anchor.ts + TOPIC_DAYS_MS),
+            limit: LATER_SCAN,
+            light,
+          })
+          .items.reverse()
+      : [];
+  for (const row of [...referenceHits, ...pool, ...forward]) {
     if (shown.has(row.id) || !allowedContext(row, people, authorIds)) continue;
-    if (!sharesTwoStems(subject, stemsFor(row))) continue;
+    if (
+      !referenceHits.includes(row) &&
+      !sharesTwoStems(subject, stemsFor(row)) &&
+      !(
+        mediaSubject.size &&
+        row.ts - anchor.ts <= TOPIC_DAYS_MS &&
+        reminder(row) &&
+        matchesSubject(mediaSubject, stemsFor(row))
+      )
+    )
+      continue;
+    shown.add(row.id);
     picked.push(row);
     if (picked.length === LATER_SHOWN) break;
   }
-  return picked.reverse();
+  return picked.sort((a, b) => a.id - b.id);
 }
 
 /** `laterRows` for the hits whose windows are shown. */
@@ -171,7 +365,14 @@ export function laterOf(
 ): Map<number, StoredMessage[]> {
   const stems = new Map<
     number,
-    { text: string | null; transcript: string | null; ocrText: string | null; docText: string | null; words: Set<string> }
+    {
+      text: string | null;
+      transcript: string | null;
+      ocrText: string | null;
+      docText: string | null;
+      mapText: string | null;
+      words: Set<string>;
+    }
   >();
   const stemsFor = (message: StoredMessage): Set<string> => {
     let cached = stems.get(message.id);
@@ -180,13 +381,15 @@ export function laterOf(
       cached.text !== message.text ||
       cached.transcript !== message.transcript ||
       cached.ocrText !== message.ocrText ||
-      cached.docText !== message.docText
+      cached.docText !== message.docText ||
+      cached.mapText !== message.mapText
     ) {
       cached = {
         text: message.text,
         transcript: message.transcript,
         ocrText: message.ocrText,
         docText: message.docText,
+        mapText: message.mapText,
         words: subjectStems(message),
       };
       stems.set(message.id, cached);
@@ -232,7 +435,17 @@ export function laterOf(
   const hydrateIds: number[] = [];
   const seenHydrate = new Set<number>();
   for (const hit of shown) {
-    const picked = laterRows(db, hit, rows.get(hit.id) ?? [hit], opts, people, author, candidates.get(hit.id), stemsFor, true);
+    const picked = laterRows(
+      db,
+      hit,
+      rows.get(hit.id) ?? [hit],
+      opts,
+      people,
+      author,
+      candidates.get(hit.id),
+      stemsFor,
+      true
+    );
     lightResult.set(hit.id, picked);
     for (const row of picked) {
       if (!seenHydrate.has(row.id)) {
@@ -266,19 +479,22 @@ function addExpandedWords(target: Set<string>, foldedText: string): void {
 }
 
 function extractEvidenceNames(query: string, knownPersonNames?: ReadonlySet<string>): string[] {
-  const words = [...query.matchAll(WORD_RE)];
+  const words = questionParts(query);
   // Title Case is formatting (excluding ALL-CAPS acronyms), not evidence that every noun is a proper name.
-  if (words.filter((word) => TITLE_CASE_RE.test(word[0])).length > words.length / 2) return [];
+  if (words.filter((word) => TITLE_CASE_RE.test(word)).length > words.length / 2) return [];
   const names: string[] = [];
-  for (let i = 1; i < words.length; i++) {
-    const raw = words[i]![0];
-    if (!PROPER_NAME_RE.test(raw)) continue;
+  for (let i = 0; i < words.length; i++) {
+    const raw = words[i]!;
     const folded = foldText(raw);
     if (TEMPORAL_NAMES.has(folded)) continue;
+    const known = knownPersonNames?.has(folded) === true;
+    const proper = i > 0 && PROPER_NAME_RE.test(raw);
+    if (!known && !proper) continue;
+    // A lowercase word in a label can just be a topic ("service", "office").
+    // Search those chats too, but only require name evidence for real given names.
     if (
       inflectionForms(folded).some(isFirstName) ||
-      knownPersonNames?.has(folded) === true ||
-      NAME_PREPOSITIONS.has(foldText(words[i - 1]![0]))
+      (proper && (known || (!knownPersonNames?.size && NAME_PREPOSITIONS.has(foldText(words[i - 1]!)))))
     ) {
       names.push(folded);
     }
@@ -301,14 +517,40 @@ export function scoreAndFilterContexts(
   query: string,
   rows: ReadonlyMap<number, StoredMessage[]>,
   identity: AccountIdentity,
-  knownPersonNames?: ReadonlySet<string>
+  knownPersonNames?: ReadonlySet<string>,
+  terms = query,
+  settings?: Pick<RecallSettings, "model" | "meaningOnlyMinSimilarity">
 ): HybridHit[] {
-  const tokens = contentTokens(query);
+  const tokens = contentTokens(terms);
   const evidenceNames = extractEvidenceNames(query, knownPersonNames);
   if (tokens.length < 2 && evidenceNames.length === 0) return [...hits];
 
-  const evidenceForms = evidenceNames.map((name) => inflectionForms(name));
-  const tokenInfos = tokens.length >= 2 ? tokens.map((token) => ({ token, forms: inflectionForms(token) })) : null;
+  const evidenceForms = evidenceNames.map((name) =>
+    inflectionForms(name).flatMap((form) => (knownPersonNames?.has(name) ? [form, ...diminutivesOf(form)] : [form]))
+  );
+  const tokenInfos = tokens.length >= 2 ? tokens.map((token) => ({ token, forms: searchWordForms(token) })) : null;
+  // First-person questions supply an authorship hint without excluding
+  // a reply by the other person. Explicit sender filters still take priority.
+  const asksAboutOwnWords =
+    /\b(?:did i|have i|i said|i told|i asked|i-am spus|i-am zis|am spus eu|am zis eu|j.ai dit)\b/.test(foldText(query));
+  const foldedQuery = foldText(query);
+  const signal = answerSignals(query);
+  // In a short noun phrase ("the document about ...", "factura cu ..."),
+  // prefer the requested item over messages repeating just its modifiers.
+  const head = /^(?:(?:the|un|o|le|la) )?([a-z]{4,}) (?:cu|despre|about|with|pour|avec)\b/.exec(foldedQuery)?.[1];
+  const subject = head && !QUERY_STOPWORDS.has(head) ? searchWordForms(head) : [];
+  const wantsPhoto =
+    /\b(?:poza|poze|pozele|screenshot|captura|fotografie|fotografia|photo|picture|image|imagine|imaginea)\b/.test(
+      foldedQuery
+    );
+  const wantsVoice =
+    /\b(?:(?:mesaj(?:ul|ului|e|ele)?|nota|messages?|notes?) (?:vocal[ae]?|audio)|(?:o|pe|in|din|prin) vocal[ae]?|(?:voice|audio) (?:note|message|recording|memo)|voicemail|transcript|transcrierea?)\b/.test(
+      foldedQuery
+    );
+  const wantsGroup =
+    /\b(?:(?:pe|in|din|de pe) grup(?:ul)?|(?:in|from|on) (?:the |our |a )?group|(?:dans|sur) le groupe)\b/.test(
+      foldedQuery
+    );
   const displayCache = new Map<string, string>();
   const displayOf = (jid: string): string => {
     let name = displayCache.get(jid);
@@ -382,7 +624,59 @@ export function scoreAndFilterContexts(
         if (info.forms.some((form) => wordSet.has(form))) matched++;
       }
     }
-    const rank = hit.score + 0.008 * (matched / tokenInfos.length);
+    if (hit.translationOnly && (hit.similarity ?? 0) < (settings?.meaningOnlyMinSimilarity ?? Infinity)) {
+      // Neither a display name nor the same word in a second language
+      // corroborates a single translation in a longer question.
+      const visible = new Set(splitFoldedWords(foldedBody));
+      if (
+        !tokenInfos.some((info) => info.token !== hit.translationOnly && info.forms.some((form) => visible.has(form)))
+      )
+        continue;
+    }
+    const raw = messageBodyText(hit.message);
+    const own = foldText(raw);
+    const ownWords = new Set(splitFoldedWords(own));
+    let topical = 0;
+    for (const { token, forms } of tokenInfos) {
+      if (token.length < 3 || knownPersonNames?.has(token)) continue;
+      const equivalents = family(token);
+      if (
+        forms.some((form) => ownWords.has(form)) ||
+        equivalents?.some(
+          (form) =>
+            ownWords.has(foldText(form)) || (hit.message.ocrText && form.length >= 4 && own.includes(foldText(form)))
+        )
+      )
+        topical++;
+    }
+    // Source cues can rerank only existing visible hits. Mentioning an
+    // audio message in a text does not make that text a recording.
+    const supported = topical > 0 || (hit.similarity ?? 0) >= (settings?.meaningOnlyMinSimilarity ?? Infinity);
+    const requestedMedia =
+      (wantsPhoto && hit.message.ocrText) ||
+      (wantsVoice && (hit.message.type === "voice" || hit.message.type === "audio") && hit.message.transcript?.trim());
+    const media = supported && requestedMedia ? 0.022 : 0;
+    const group = supported && wantsGroup && hit.message.chatJid.endsWith("@g.us") ? 0.012 : 0;
+    const authorship = asksAboutOwnWords && hit.message.fromMe ? 0.012 : 0;
+    const cue = topical > 0 ? (signal?.(own, raw) ?? 0) : 0;
+    const focus = topical >= 2 && subject.some((form) => ownWords.has(form)) ? 0.018 : 0;
+    const value = 0.02 * Math.min(2, cue);
+    const length = lengthWeight(raw.length);
+    // Keep an independent strong semantic result competitive with a
+    // keyword match. Very long text needs stronger support than a reply.
+    const semantic =
+      settings?.model === "bge-m3" && hit.semanticRank !== null && hit.similarity !== null
+        ? Math.min(0.064, Math.max(0, (hit.similarity - 0.4) * 0.16))
+        : 0;
+    const rank =
+      Math.max(
+        semantic,
+        (hit.score + 0.008 * (matched / tokenInfos.length) + Math.min(0.032, topical * 0.009) + value) * length
+      ) +
+      media +
+      group +
+      authorship +
+      focus;
     kept.push({ hit, index, rank });
   }
 
@@ -507,29 +801,27 @@ export function extractPersonBoost(
   db: AccountDb,
   identity: AccountIdentity,
   query: string,
-  noCatchup: NoCatchupChats | null
+  noCatchup: NoCatchupChats | null,
+  people: PrivatePeople | null = null
 ): { chats: string[]; strippedQuery: string; names: ReadonlySet<string> } | null {
-  const words = [...query.matchAll(WORD_RE)];
+  const words = questionParts(query);
   if (words.length < 2) return null;
   // Title Case formatting (excluding ALL-CAPS acronyms like UK, DSV) is not a person signal.
-  if (words.filter((word) => TITLE_CASE_RE.test(word[0])).length > words.length / 2) return null;
+  if (words.filter((word) => TITLE_CASE_RE.test(word)).length > words.length / 2) return null;
   const candidates = words
-    .map((match, index) => ({ match, index, folded: foldText(match[0]) }))
-    .filter(
-      ({ match, folded }) =>
-        PROPER_NAME_RE.test(match[0]) && !TEMPORAL_NAMES.has(folded) && !QUERY_STOPWORDS.has(folded)
-    );
+    .filter((word) => /^\p{L}{3,}$/u.test(word) && !/^\p{Lu}+$/u.test(word))
+    .map(foldText)
+    .filter((word) => !TEMPORAL_NAMES.has(word) && !QUERY_STOPWORDS.has(word));
   if (candidates.length === 0) return null;
 
   const { wordIndex } = getPersonBoostIndex(db, identity);
   if (wordIndex.size === 0) return null;
 
   const matchedChatJids = new Set<string>();
-  const matchedIndices = new Set<number>();
   const matchedNames = new Set<string>();
 
-  for (const cand of candidates) {
-    const forms = inflectionForms(cand.folded);
+  for (const cand of new Set(candidates)) {
+    const forms = inflectionForms(cand);
     const wanted = new Set<string>(forms);
     for (const form of forms) for (const related of diminutivesOf(form)) wanted.add(related);
     const chatsForWord = new Set<string>();
@@ -537,28 +829,20 @@ export function extractPersonBoost(
       const list = wordIndex.get(w);
       if (list === undefined) continue;
       for (const entry of list) {
-        if (noCatchup !== null && noCatchup.chatIds.has(entry.id)) continue;
+        if (noCatchup?.chatIds.has(entry.id) || people?.names(entry.jid)) continue;
         chatsForWord.add(entry.jid);
+        if (chatsForWord.size > MAX_PERSON_BOOST_CHATS) break;
       }
     }
     if (chatsForWord.size >= 1 && chatsForWord.size <= MAX_PERSON_BOOST_CHATS) {
       for (const jid of chatsForWord) matchedChatJids.add(jid);
-      matchedIndices.add(cand.index);
-      matchedNames.add(cand.folded);
+      matchedNames.add(cand);
     }
   }
 
   if (matchedChatJids.size === 0 || matchedChatJids.size > MAX_PERSON_BOOST_CHATS) return null;
 
-  const drop = new Set<number>(matchedIndices);
-  for (const idx of matchedIndices) {
-    if (idx > 0 && foldText(words[idx - 1]![0]) === "lui") drop.add(idx - 1);
-  }
-  const strippedQuery = words
-    .filter((_, idx) => !drop.has(idx))
-    .map((word) => word[0])
-    .join(" ")
-    .trim();
+  const strippedQuery = simplifyQuestion(query, matchedNames, true);
   if (contentTokens(strippedQuery).length < 1) return null;
   return { chats: [...matchedChatJids], strippedQuery, names: matchedNames };
 }
@@ -648,7 +932,14 @@ export function renderContexts(
     const stored = rows.get(anchor.id);
     if (stored === undefined || !stored.some((m) => m.id === anchor.id)) return [];
     const after = later.get(anchor.id) ?? [];
-    return [{ anchor_id: anchor.sid, messages: render(stored), ...(after.length === 0 ? {} : { later: render(after) }), bounded: true as const }];
+    return [
+      {
+        anchor_id: anchor.sid,
+        messages: render(stored),
+        ...(after.length === 0 ? {} : { later: render(after) }),
+        bounded: true as const,
+      },
+    ];
   });
 }
 
@@ -699,4 +990,33 @@ export function contextExcerpt(
     text_truncated: true,
     ...(best > 0 ? { text_offset: best } : {}),
   };
+}
+
+const revision =
+  /\b(?:rectific\w*|corect\w*|schimbare|schimbat|renunt\w*|anulat\w*|amanat\w*|in locul|in loc de|mutat|ramanem|update|correction|instead|changed|cancelled|rescheduled|report[eé]|prolonge|annule|au lieu)\b/;
+const asksForUpdate =
+  /\b(?:final|pana la urma|dupa|ramas|acum|ultima|noua|latest|after|finally|settle|dernier|derniere|apres|maintenant)\b/;
+
+/** Only an immediate answer or a correction grounded in the same subject.
+ * Call with a visibility-filtered, date-bounded direct conversation. */
+export function followUp(
+  query: string,
+  first: StoredMessage,
+  window: readonly StoredMessage[]
+): StoredMessage | undefined {
+  const next = window.find((m) => m.id > first.id && m.ts > first.ts);
+  if (
+    !next ||
+    next.chatJid !== first.chatJid ||
+    next.ts - first.ts > 300_000 ||
+    next.type !== "text" ||
+    !next.text?.trim() ||
+    next.text.trim().endsWith("?")
+  )
+    return;
+  if (query.includes("?") && first.text?.includes("?") && next.fromMe !== first.fromMe) return next;
+  if (!asksForUpdate.test(foldText(query)) || !revision.test(foldText(next.text))) return;
+  const earlier = subjectStems(first, true);
+  for (const stem of subjectStems(next, true)) if (earlier.has(stem)) return next;
+  return;
 }

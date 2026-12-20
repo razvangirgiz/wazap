@@ -1290,12 +1290,73 @@ END;
 `;
 // ---- end v12 ---------------------------------------------------------------
 
-/**
- * Schema v13: an index on messages.key_id alone, so a message can be found by
- * its bare stanza id (identity.findByKeyId) without scanning the table. The
- * unique index messages_key has chat_id first. Adds an index, changes no row.
- */
+// ---- v13: bounded Maps labels attached to the source message ----------------
+// The shared index makes cross-column AND, caps, filters and paging identical.
+// Maps-only changes do not feed embeddings or replay history through new_since.
 const V13 = `
+ALTER TABLE messages ADD COLUMN map_text TEXT;
+
+DROP TRIGGER messages_fts_insert;
+DROP TRIGGER messages_fts_delete;
+DROP TRIGGER messages_content_update;
+DROP TABLE messages_fts;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+  text,
+  transcript,
+  ocr_text,
+  doc_text,
+  map_text,
+  content = 'messages',
+  content_rowid = 'id',
+  tokenize = 'trigram remove_diacritics 1'
+);
+INSERT INTO messages_fts(messages_fts, rank) VALUES ('secure-delete', 1);
+INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+
+CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+BEGIN
+  INSERT INTO messages_fts(rowid, text, transcript, ocr_text, doc_text, map_text) VALUES (new.id, new.text, new.transcript, new.ocr_text, new.doc_text, new.map_text);
+END;
+
+CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages
+BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, text, transcript, ocr_text, doc_text, map_text) VALUES ('delete', old.id, old.text, old.transcript, old.ocr_text, old.doc_text, old.map_text);
+END;
+
+CREATE TRIGGER messages_content_update AFTER UPDATE OF text, transcript, ocr_text, doc_text, map_text ON messages
+WHEN old.text IS NOT new.text OR old.transcript IS NOT new.transcript OR old.ocr_text IS NOT new.ocr_text OR old.doc_text IS NOT new.doc_text OR old.map_text IS NOT new.map_text
+BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, text, transcript, ocr_text, doc_text, map_text) VALUES ('delete', old.id, old.text, old.transcript, old.ocr_text, old.doc_text, old.map_text);
+  INSERT INTO messages_fts(rowid, text, transcript, ocr_text, doc_text, map_text) VALUES (new.id, new.text, new.transcript, new.ocr_text, new.doc_text, new.map_text);
+  DELETE FROM embeddings WHERE message_id = new.id
+    AND (old.text IS NOT new.text OR old.transcript IS NOT new.transcript
+      OR coalesce(old.ocr_text, '') IS NOT coalesce(new.ocr_text, '')
+      OR coalesce(old.doc_text, '') IS NOT coalesce(new.doc_text, ''));
+  INSERT INTO embed_queue(message_id)
+    SELECT new.id WHERE (new.text IS NOT NULL OR new.transcript IS NOT NULL
+        OR (new.ocr_text IS NOT NULL AND new.ocr_text <> '')
+        OR (new.doc_text IS NOT NULL AND new.doc_text <> ''))
+      AND (old.text IS NOT new.text OR old.transcript IS NOT new.transcript
+        OR coalesce(old.ocr_text, '') IS NOT coalesce(new.ocr_text, '')
+        OR coalesce(old.doc_text, '') IS NOT coalesce(new.doc_text, ''))
+      AND EXISTS (SELECT 1 FROM meta WHERE key = 'embed_model')
+      AND NOT EXISTS (SELECT 1 FROM embed_queue WHERE message_id = new.id);
+END;
+
+CREATE TRIGGER messages_tombstone_map AFTER UPDATE OF deleted_at ON messages
+WHEN old.deleted_at IS NULL AND new.deleted_at IS NOT NULL AND new.map_text IS NOT NULL
+BEGIN
+  UPDATE messages SET map_text = NULL WHERE id = new.id;
+END;
+
+INSERT INTO meta(key, value) VALUES ('map_backfill', 'pending');
+`;
+// ---- end v13 ---------------------------------------------------------------
+
+// ---- v14: look up a bare stanza id across chats -----------------------------
+// The existing messages_key index starts with chat_id.
+const V14 = `
 CREATE INDEX IF NOT EXISTS messages_key_id ON messages(key_id);
 `;
 
@@ -1314,6 +1375,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 11, sql: V11 },
   { version: 12, sql: V12 },
   { version: 13, sql: V13 },
+  { version: 14, sql: V14 },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

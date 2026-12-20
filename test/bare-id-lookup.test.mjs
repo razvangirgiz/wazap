@@ -1,6 +1,6 @@
 /**
  * Bare stanza ids resolve only for reads, and only when one message matches.
- * Writes retain full message ids. Migration 13 indexes bare lookups.
+ * Writes retain full message ids. Migration 14 indexes bare lookups.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -74,8 +74,8 @@ test("bare lookup rejects invalid stanza ids", () => {
   db.close();
 });
 
-test("migration 13 runs on a version 12 file and creates messages_key_id", () => {
-  assert.equal(SCHEMA_VERSION, 13);
+test("a v12 upgrade runs Maps migration 13 before creating messages_key_id in migration 14", () => {
+  assert.equal(SCHEMA_VERSION, 14);
   const path = join(tempDir("wazap-v12-"), "wazap.sqlite");
   const old = new (sqlite().DatabaseSync)(path);
   old.exec("PRAGMA foreign_keys = ON");
@@ -94,8 +94,9 @@ test("migration 13 runs on a version 12 file and creates messages_key_id", () =>
   old.close();
 
   const db = AccountDb.open(path, { now: () => T0 + 86_400_000, checkpointDelayMs: 0 });
-  assert.equal(db.schemaVersion, 13);
+  assert.equal(db.schemaVersion, 14);
   assert.equal(db.getMeta("migrated_v13") !== null, true);
+  assert.equal(db.getMeta("migrated_v14") !== null, true);
   assert.equal(db.identity.findByKeyId("OLD001")[0]?.sid, sid(false, PEER, "OLD001"), "the lookup works on the migrated file");
   db.close();
   const reader = new (sqlite().DatabaseSync)(path, { readOnly: true });
@@ -110,29 +111,31 @@ test("migration 13 runs on a version 12 file and creates messages_key_id", () =>
   }
 });
 
-test("migration 13 preserves v12 visual data, with or without an existing index", () => {
+test("migration 14 preserves v13 Maps and visual data, with or without an existing index", () => {
   for (const alreadyIndexed of [false, true]) {
-    const path = join(tempDir("wazap-v12-visual-"), "wazap.sqlite");
+    const path = join(tempDir("wazap-v13-visual-"), "wazap.sqlite");
     const old = new (sqlite().DatabaseSync)(path);
     old.exec("PRAGMA foreign_keys = ON; BEGIN IMMEDIATE");
-    for (const migration of MIGRATIONS.filter((entry) => entry.version <= 12)) {
+    for (const migration of MIGRATIONS.filter((entry) => entry.version <= 13)) {
       old.exec(migration.sql);
       old.exec(`PRAGMA user_version = ${migration.version}`);
     }
     old.prepare("INSERT INTO meta(key, value) VALUES ('owner', ?)").run(ME);
     old.prepare("INSERT INTO chats(id, jid, kind) VALUES (1, ?, 'direct')").run(PEER);
-    old.prepare("INSERT INTO messages(id, chat_id, key_id, from_me, ts, type) VALUES (?, 1, 'VISUAL1', 0, ?, 'image')").run((T0 / 1000) * 1048576, T0);
+    old.prepare("INSERT INTO messages(id, chat_id, key_id, from_me, ts, type, map_text) VALUES (?, 1, 'VISUAL1', 0, ?, 'image', 'Google Maps Cluj')").run((T0 / 1000) * 1048576, T0);
     old.prepare("INSERT INTO media_visual(message_id, model, source_kind, source_hash, dhash, dims, full_vec, updated_at) VALUES (?, 'model', 'original', 'hash', '1234', 1, X'01', 42)").run((T0 / 1000) * 1048576);
     if (alreadyIndexed) old.exec("CREATE INDEX messages_key_id ON messages(key_id)");
     old.exec("COMMIT");
     old.close();
     const db = AccountDb.open(path, { now: () => T0 + 86_400_000, checkpointDelayMs: 0 });
-    assert.equal(db.schemaVersion, 13);
+    assert.equal(db.schemaVersion, 14);
     db.close();
     const reader = new (sqlite().DatabaseSync)(path, { readOnly: true });
     try {
       assert.equal(reader.prepare("SELECT source_hash FROM media_visual").get().source_hash, "hash");
-      assert.ok(reader.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'messages_key_id'").get());
+      assert.equal(reader.prepare("SELECT map_text FROM messages WHERE key_id = 'VISUAL1'").get().map_text, "Google Maps Cluj");
+      assert.equal(reader.prepare("SELECT count(*) AS n FROM messages_fts WHERE messages_fts MATCH 'map_text:Cluj'").get().n, 1);
+      assert.deepEqual(reader.prepare("PRAGMA index_info(messages_key_id)").all().map((row) => row.name), ["key_id"]);
     } finally {
       reader.close();
     }

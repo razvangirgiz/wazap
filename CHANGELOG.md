@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.13.0
+
+- **Continue a local investigation.** Follow the next page of independent leads, optionally filtering by words in the evidence. Each page rechecks the current source permissions.
+- **Check the sender and possible replies.** The [local investigation tool](https://github.com/razvangirgiz/wazap/blob/v1.13.0/docs/investigate.md) flags possible author mix-ups, follows eligible replies up to 48 hours later and improves ranking for sparse clues. Verify the actual words before relying on a suggested connection.
+- **Optional local evaluation.** A one-month, opt-in trial can count search signals and explicit feedback without logging query or message text. No new AI service is required. The default WhatsApp server and database schema are unchanged.
+
+## 1.12.0
+
+- **Search across local archives.** Run the optional [investigation tool](https://github.com/razvangirgiz/wazap/blob/v1.12.0/docs/investigate.md) to compare authorized WhatsApp and Messenger evidence. The timeline cites individual messages and marks possible connections separately. Check the original messages before treating a connection as fact.
+- **Optional local memory.** Refresh a private index of keyed signals for eligible direct conversations. Each search reads the source messages again under current visibility rules. This mode works without a new model or external AI service.
+- **Multilingual and media search.** More queries can use translated terms, nearby messages, indexed photos and place labels extracted from map links. Search respects date boundaries when it expands an album and rechecks quoted messages before display.
+- **Upgrade.** Database schema 13 adds local map labels. Wazap makes a pre-migration copy before upgrading an existing database. Keep that copy for rollback. The optional cross-platform tool requires a separate Mezzenger installation.
+
 ## 1.11.1
 
 - **Faster semantic search with WASM SIMD vector prefiltering.** A zero-dependency WebAssembly SIMD (`i32x4.dot_i16x8_s`) prefilter with exact error bounds accelerates vector worker scans by 4.4x at median (7.5x p95 on 100k x 3072 vectors) while keeping bit-exact Float64 parity, and pairs broad-query person-boost embeddings in a single round-trip.
