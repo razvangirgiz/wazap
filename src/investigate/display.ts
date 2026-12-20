@@ -200,7 +200,7 @@ export function display(
       for (const [j, near] of (result.memory?.context ?? []).entries()) {
         if (near.index !== i) continue;
         lines.push(
-          "      Context [" +
+          (near.after_match ? "      Mesaj ulterior de verificat [" : "      Context [") +
             (j + 1) +
             "] · " +
             format.format(Date.parse(near.timestamp)) +

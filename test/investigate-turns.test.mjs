@@ -147,3 +147,88 @@ test("a Messenger continuation is labelled by direction and never treated as a l
   assert.equal(d.context[0].sender, "other");
   assert.deepEqual(d.follow_ups, [{ index: 0, context_index: 0, elapsed_seconds: 120, relation: "same_sender" }]);
 });
+
+test("outcomes follow statements across ranked direct chats without promoting later texts to replies", () => {
+  const x = row("request", 0, true, "Factura pentru pachet ajunge azi");
+  const y = row("other", 2, false, "Pachet expediat", { chat_id: "234@lid" });
+  const more = [
+    row("update", 90, true, "O mut pe mâine"),
+    row("when", 450, false, "La 17?"),
+    row("done", 1440, true, "Gata"),
+    row("fourth", 1440 + 1, false, "Altceva"),
+    row("there", 360, true, "La recepție", { chat_id: y.chat_id }),
+  ];
+  const s = seq([x, y, ...more], "Cum a rămas cu factura pentru pachet?");
+  const page = [x, y];
+  const d = s.details(page, undefined, [1, 0], "automatic");
+  assert.deepEqual(d.context.map((it) => [it.index, it.message_id]), [[1, "there"], [0, "update"], [0, "when"], [0, "done"]]);
+  assert.ok(d.context.every((it) => it.after_match));
+  assert.equal(d.follow_ups, undefined);
+  assert.equal(d.possible_replies, undefined);
+  assert.deepEqual(s.details(page, x).context.map((it) => it.message_id), ["update", "when", "done"]);
+  assert.deepEqual(s.details(page, undefined, false).context, []);
+  assert.deepEqual(seq([x, ...more], "Unde e factura?").details([x], undefined, [0], "automatic").context, []);
+});
+
+test("outcomes stay within three chats, three consecutive texts and one day from the latest primary", () => {
+  const start = row("start", 0, true, "Factura");
+  const topic = row("last", 1800, true, "Pachet");
+  const inputs = [start, row("old", 180, false, "old"), topic];
+  for (let i = 1; i <= 4; i++) inputs.push(row("new" + i, 1800 + 60 * i, true, "ok"));
+  const heads = [topic];
+  for (let i = 1; i <= 3; i++) {
+    const chat = { chat_id: i + "@s.whatsapp.net" };
+    const item = row("m" + i, 100, true, "Factura", chat);
+    inputs.push(item, row("n" + i, 170, false, "da", chat));
+    heads.push(item);
+  }
+  const s = seq(inputs, "Cum a rămas cu factura pentru pachet?");
+  const d = s.details([start, ...heads], undefined, [0, 1, 2, 3, 4], "automatic");
+  assert.deepEqual(d.context.map((it) => it.message_id), ["new1", "new2", "new3", "n1", "n2"]);
+  assert.equal(d.context[0].index, 1);
+  assert.deepEqual(s.details([start, ...heads], { ...start, message_id: "stale" }).context, []);
+});
+
+test("outcome context rejects stale citations, ambiguous time, unknown direction and out-of-scope messages", () => {
+  const x = row("primary", 0, true, "Factura");
+  const y = row("later", 61, false, "Achitată");
+  const run = (items, hit = x) => seq([x, ...items], "Ce s-a întâmplat cu factura?").details([hit], undefined, [0], "automatic").context;
+  assert.equal(run([y]).length, 1);
+  for (const change of [{ chat_id: "other" }, { account_id: "work" }, { chat_kind: "group" }, { source: "mezzenger" }, { from_me: undefined }, { anchor_id: "a" }]) {
+    assert.deepEqual(run([{ ...y, ...change }]), []);
+  }
+  assert.deepEqual(run([row("late", 1441, false, "da")]), []);
+  assert.deepEqual(run([y, { ...y, message_id: "tie" }]), []);
+  assert.deepEqual(run([row("unknown", 40, undefined, "?"), y]), []);
+  assert.deepEqual(run([y], { ...x, text: "edited" }), []);
+  assert.deepEqual(run([y], { ...x, timestamp: y.timestamp }), []);
+  assert.deepEqual(run([y], { ...x, from_me: false }), []);
+});
+
+test("outcome wording alone does not open unrelated chats, and opt-out preserves ordinary lookup", () => {
+  const x = row("topic", 0, true, "Factura a plecat");
+  const y = row("later", 61, false, "Gata");
+  const z = row("other", 120, true, "A rămas cheia la mine", { chat_id: "234@lid" });
+  const unrelated = row("private", 190, false, "off topic", { chat_id: z.chat_id });
+  const q = "Cum a rămas cu factura?";
+  for (const [query, option, expected] of [[q, undefined, ["later"]], [q, false, []], ["Factura", true, ["later"]], ["Factura", undefined, []]]) {
+    const s = new Sequences(query, undefined, undefined, option);
+    s.extend("whatsapp", { messages: [] }, [x, y, z, unrelated], [["ramas"], ["factura"]]);
+    const d = s.details([x, z], undefined, [1, 0], "automatic");
+    assert.deepEqual(d.context.map((it) => it.message_id), expected);
+  }
+});
+
+test("later Messenger texts keep their source, deduplicate primary evidence and cannot chain", () => {
+  const chat = { source: "mezzenger", chat_id: "m", account_id: undefined };
+  const x = row("topic", 0, true, "Invoice", chat);
+  const y = row("later", 61, false, "Arrived", chat);
+  const z = row("note", 62, true, "OK ".repeat(300), chat);
+  const s = new Sequences("What happened with the invoice?");
+  s.extend("mezzenger", { matches: [] }, [x, y, z], [["invoice"]]);
+  const d = s.details([x, y], undefined, [0, 1], "automatic");
+  assert.deepEqual(d.context.map((it) => [it.source, it.index, it.message_id]), [["mezzenger", 0, "note"]]);
+  assert.equal(d.context[0].truncated, true);
+  assert.equal(d.context[0].text.length, 480);
+  assert.deepEqual(s.details([x], z).context, []);
+});

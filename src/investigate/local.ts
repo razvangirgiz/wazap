@@ -45,6 +45,9 @@ function whatsapp() {
 const configSchema = z.strictObject({ account_id: identifier, mezzenger_db: z.string().min(1), pairs: linksSchema });
 
 export const localSchema = schema.extend({
+  outcome: z.boolean().optional().describe(
+    "For an outcome, check up to three later texts per relevant direct chat within 24 hours. Defaults to detecting common outcome questions."
+  ),
   cursor: z
     .string()
     .regex(/^[1-9]\d{0,5}\.[a-f0-9]{64}$/u)
@@ -67,7 +70,7 @@ export const localSchema = schema.extend({
     ),
 });
 export async function local(request: z.input<typeof localSchema>, signal?: AbortSignal, preview = false) {
-  const { context_for, cursor, focus, ...input } = localSchema.parse(request);
+  const { context_for, cursor, focus, outcome, ...input } = localSchema.parse(request);
   const {
     INVESTIGATE_WAZAP_ACCOUNT: account,
     INVESTIGATE_MEZZENGER_BIN: bin,
@@ -160,7 +163,7 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
   const root = process.env.WAZAP_DATA_DIR ?? join(homedir(), ".wazap");
   const guard = pin ? () => !!account && verifyOwner(root, account, pin) : undefined;
   const settings = !input.person && !input.include_groups && !plan(input.query).exact ? memorySettings() : undefined;
-  const seq = settings ? new Sequences(input.query, openMemory(settings, input.query), input.timezone) : undefined;
+  const seq = settings ? new Sequences(input.query, openMemory(settings, input.query), input.timezone, outcome) : undefined;
   if ((cursor && !seq) || (focus && !cursor))
     throw new Error("Continuation requires a local direct search and a cursor");
   const range = searchRange(input);

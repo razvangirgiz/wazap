@@ -10,6 +10,12 @@ const unquoted = (query: string) =>
     .replace(/[-‐‑’']/gu, " ")
     .replace(/\s+/gu, " ");
 
+export function asksForOutcome(query: string) {
+  return /\b(?:cum (?:a|au|am) ramas|pana la urma|ce s a (?:intamplat|decis|stabilit|rezolvat)|cum s a (?:terminat|rezolvat)|deznodamant|what happened|how did .+ end|what was decided)\b/u.test(
+    unquoted(query)
+  );
+}
+
 export function asksForReply(query: string) {
   return /\b(?:raspun\w*|replica|ce (?:mi a|i am|a|am) (?:mai )?(?:spus|zis|scris)|cum (?:a|am) reactionat|reply|replied|respond\w*|answer\w*|what did .+ say)\b/u.test(
     unquoted(query)
