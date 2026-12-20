@@ -314,29 +314,35 @@ export class Sequences {
       });
     });
     if (this.outcome && (anchor || preview)) {
-      // The order of episodes selects the chats. The last verified primary
-      // in each chat sets its own clock. A manual selection stays exclusive.
-      const byChat = new Map<string, number>();
-      const terms = new Set(
-        conceptGroups(this.query)
-          .map(([word]) => word)
-          .filter((word) => !/^(?:ramas|pana|urma|intamplat|rezolvat|decis|stabilit|terminat|happened|end)$/u.test(word))
+      // Count a topic once per verified hit, including its known forms.
+      // An automatic anchor still needs a literal clue from the question.
+      const topics = conceptGroups(this.query).filter(
+        ([word]) => !/^(?:ramas|pana|urma|intamplat|rezolvat|decis|stabilit|terminat|happened|end)$/u.test(word)
       );
-      const candidates = anchor ? targets : hints;
-      const eligible = new Set(candidates.map((h) => h.index));
-      const order = !anchor && Array.isArray(preview) ? preview : [...eligible];
-      for (const index of order) {
-        if (!eligible.has(index)) continue;
-        const item = timeline[index];
-        // A generic outcome cue or translated search term on its own
-        // does not justify automatically showing a different conversation.
-        if (!anchor && !tokens(item.text ?? "").some((word) => terms.has(word))) continue;
-        const chat = keyOf({ ...item, message_id: "" });
-        const prev = byChat.get(chat);
-        if (prev === undefined && byChat.size >= 3) continue;
-        if (prev === undefined || index > prev) byChat.set(chat, index);
+      const matches = new Map<number, string[]>();
+      const frequency = new Map<string, number>();
+      for (const { index } of anchor ? targets : hints) {
+        const words = new Set(tokens(timeline[index].text ?? ""));
+        const hits = topics.filter((forms) => forms.some((w) => words.has(w))).map(([word]) => word);
+        for (const word of hits) frequency.set(word, (frequency.get(word) ?? 0) + 1);
+        if (anchor || hits.some((word) => words.has(word))) matches.set(index, hits);
       }
-      for (const index of byChat.values()) {
+      const byChat = new Map<string, { index: number; score: number }>();
+      const order = !anchor && Array.isArray(preview) ? preview : matches.keys();
+      for (const index of order) {
+        const words = matches.get(index);
+        if (!words) continue;
+        const score = words.reduce((sum, word) => sum + 1 / frequency.get(word)!, 0);
+        const chat = keyOf({ ...timeline[index], message_id: "" });
+        const prev = byChat.get(chat);
+        if (!prev || score > prev.score || (score === prev.score && index > prev.index))
+          byChat.set(chat, { index, score });
+      }
+      // Retain episode order for display and for ties between chats.
+      const chosen = new Set([...byChat.values()].sort((a, b) => b.score - a.score).slice(0, 3));
+      for (const candidate of byChat.values()) {
+        if (!chosen.has(candidate)) continue;
+        const { index } = candidate;
         for (const item of this.later.get(keyOf(timeline[index])) ?? []) {
           neighbours.push({ index, item, after: true });
         }

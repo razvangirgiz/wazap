@@ -232,3 +232,44 @@ test("later Messenger texts keep their source, deduplicate primary evidence and 
   assert.equal(d.context[0].text.length, 480);
   assert.deepEqual(s.details([x], z).context, []);
 });
+
+test("outcomes prefer the specific question over a later mention of one of its words", () => {
+  const x = row("topic", 0, true, "Factura pentru pachet?");
+  const y = row("later", 1500, true, "Alt pachet");
+  const s = seq([x, row("answer", 60, false, "Da"), y, row("other", 1560, false, "Mai vedem")], "Cum a rămas cu factura pentru pachet?");
+  const page = [x, y];
+  const d = s.details(page, undefined, [1, 0], "automatic");
+  assert.deepEqual(d.context.map((it) => [it.index, it.message_id]), [[0, "answer"]]);
+  assert.deepEqual(s.details(page, y).context.map((it) => it.message_id), ["other"]);
+});
+
+test("a distinctive detail wins over repeated generic words within a chat and across chats", () => {
+  const page = [], rows = [];
+  for (let i = 0; i < 4; i++) {
+    const chat = { chat_id: (i + 1) + "@lid" };
+    const x = row("ask" + i, 0, true, i === 3 ? "Orion" : "Factura", chat);
+    page.push(x);
+    rows.push(x, row("answer" + i, 60, false, "Da", chat));
+  }
+  const last = row("new", 1500, true, "Factura factura factura", { chat_id: page[3].chat_id });
+  page.push(last);
+  rows.push(last, row("different", 1560, false, "Nu", { chat_id: last.chat_id }));
+  const s = new Sequences("Cum a rămas cu factura Orion?");
+  s.extend("whatsapp", { messages: [] }, rows, [["factura"], ["orion"]]);
+  const d = s.details(page, undefined, [0, 1, 2, 3, 4], "automatic");
+  assert.deepEqual(d.context.map((it) => it.message_id).sort(), ["answer0", "answer1", "answer3"]);
+});
+
+test("outcomes count inflections of a topic together but still require a literal clue", () => {
+  const x = row("topic", 0, true, "Facturile Orion");
+  const y = row("generic", 1500, true, "Alte facturi");
+  const z = row("translation", 0, true, "Invoices", { chat_id: "88@lid" });
+  const s = new Sequences("Cum a rămas cu facturi Orion?");
+  s.extend("whatsapp", { messages: [] }, [
+    x, row("answer", 60, false, "Da"),
+    y, row("other", 1560, false, "Altceva"),
+    z, row("unrelated", 60, false, "Da", { chat_id: z.chat_id }),
+  ], [["facturi", "facturile", "invoices"], ["orion"]]);
+  const d = s.details([x, z, y], undefined, [1, 2, 0], "automatic");
+  assert.deepEqual(d.context.map((it) => it.message_id), ["answer"]);
+});
