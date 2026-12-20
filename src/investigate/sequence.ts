@@ -327,7 +327,7 @@ export class Sequences {
         for (const word of hits) frequency.set(word, (frequency.get(word) ?? 0) + 1);
         if (anchor || hits.some((word) => words.has(word))) matches.set(index, hits);
       }
-      const byChat = new Map<string, { index: number; score: number }>();
+      const byChat = new Map<string, { index: number; score: number; latest: number }>();
       const order = !anchor && Array.isArray(preview) ? preview : matches.keys();
       for (const index of order) {
         const words = matches.get(index);
@@ -335,18 +335,37 @@ export class Sequences {
         const score = words.reduce((sum, word) => sum + 1 / frequency.get(word)!, 0);
         const chat = keyOf({ ...timeline[index], message_id: "" });
         const prev = byChat.get(chat);
+        const latest = Math.max(index, prev?.latest ?? index);
         if (!prev || score > prev.score || (score === prev.score && index > prev.index))
-          byChat.set(chat, { index, score });
+          byChat.set(chat, { index, score, latest });
+        else prev.latest = latest;
       }
       // Retain episode order for display and for ties between chats.
       const chosen = new Set([...byChat.values()].sort((a, b) => b.score - a.score).slice(0, 3));
+      const seen = new Set([...visible, ...neighbours.map(({ item }) => keyOf(item))]);
+      const updates: typeof neighbours = [];
       for (const candidate of byChat.values()) {
         if (!chosen.has(candidate)) continue;
-        const { index } = candidate;
-        for (const item of this.later.get(keyOf(timeline[index])) ?? []) {
+        const { index, latest } = candidate;
+        const first = this.later.get(keyOf(timeline[index])) ?? [];
+        let room = 3;
+        for (const item of first) {
+          if (seen.has(keyOf(item))) continue;
+          seen.add(keyOf(item));
           neighbours.push({ index, item, after: true });
+          room--;
         }
+        // Leave an isolated exchange alone. A later generic mention
+        // could start a different conversation.
+        if (latest === index || (first.length === 1 && first[0].from_me !== timeline[index].from_me)) continue;
+        const recent = this.later.get(keyOf(timeline[latest])) ?? [];
+        // Reuse spare places. Allow a short incoming response to a
+        // follow-up of mine even when the original window is full.
+        if (timeline[latest].from_me && recent[0]?.from_me === false) room = Math.max(room, 2);
+        for (const item of recent.filter((x) => !seen.has(keyOf(x))).slice(0, room))
+          updates.push({ index: latest, item, after: true });
       }
+      neighbours.push(...updates);
     }
     const context = neighbours.flatMap(({ index, item, after }) => {
       const key = keyOf(item);

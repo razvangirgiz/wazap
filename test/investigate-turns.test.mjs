@@ -273,3 +273,35 @@ test("outcomes count inflections of a topic together but still require a literal
   const d = s.details([x, z, y], undefined, [1, 2, 0], "automatic");
   assert.deepEqual(d.context.map((it) => it.message_id), ["answer"]);
 });
+
+test("a later outgoing follow-up can add two texts without displacing the specific exchange", () => {
+  const x = row("topic", 0, false, "Factura pentru pachet");
+  const y = row("follow", 1800, true, "Mai schimbăm factura?");
+  const s = seq([
+    x, row("first", 60, true, "Verific"), row("second", 61, false, "E urgent"), row("third", 62, true, "Aștept"),
+    y, row("wait", 1860, false, "Stai"), row("decision", 1861, false, "Rămâne așa"), row("extra", 1862, false, "Altceva"),
+  ], "Cum a rămas cu factura pentru pachet?");
+  const page = [x, y];
+  const d = s.details(page, undefined, [1, 0], "automatic");
+  assert.deepEqual(d.context.map((it) => [it.index, it.message_id]), [
+    [0, "first"], [0, "second"], [0, "third"], [1, "wait"], [1, "decision"],
+  ]);
+  assert.ok(d.context.every((it) => it.after_match));
+  assert.equal(d.possible_replies, undefined);
+  assert.deepEqual(s.details(page, x).context.map((it) => it.message_id), ["first", "second", "third"]);
+  assert.deepEqual(s.details(page, y).context.map((it) => it.message_id), ["wait", "decision", "extra"]);
+  assert.deepEqual(s.details(page, undefined, false).context, []);
+  const stale = s.details([x, { ...y, text: "Factura editată" }], undefined, [0, 1], "automatic");
+  assert.deepEqual(stale.context.map((it) => it.message_id), ["first", "second", "third"]);
+});
+
+test("overlapping outcome windows use only spare places, keeping the original citation", () => {
+  const x = row("topic", 0, true, "Factura pentru pachet");
+  const y = row("follow", 90, false, "Factura e gata");
+  const s = seq([
+    x, row("first", 60, true, "Am întrebat"), y, row("shared", 91, false, "Am trimis"),
+    row("decision", 92, true, "Am primit"), row("extra", 93, true, "Altceva"),
+  ], "Cum a rămas cu factura pentru pachet?");
+  const d = s.details([x, y], undefined, [0, 1], "automatic");
+  assert.deepEqual(d.context.map((it) => [it.index, it.message_id]), [[0, "first"], [0, "shared"], [1, "decision"]]);
+});

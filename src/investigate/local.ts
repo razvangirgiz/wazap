@@ -46,7 +46,7 @@ const configSchema = z.strictObject({ account_id: identifier, mezzenger_db: z.st
 
 export const localSchema = schema.extend({
   outcome: z.boolean().optional().describe(
-    "For an outcome, check up to three later texts per relevant direct chat within 24 hours. Defaults to detecting common outcome questions."
+    "Check up to three texts after the best match and up to two more after a follow-up in the same direct chat, each within 24 hours of its match. Defaults to detecting common outcome questions."
   ),
   cursor: z
     .string()
