@@ -425,7 +425,7 @@ export class AccountSends {
   sendMedia(
     chatId: string,
     source: MediaSource,
-    opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean; sha256?: string; pinned?: PinnedMedia },
+    opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean; asSticker: boolean; sha256?: string; pinned?: PinnedMedia },
     attempt?: SendAttempt
   ): Promise<SentMessage> {
     return this.host.guarded(async () => {
@@ -452,7 +452,8 @@ export class AccountSends {
       const sent = await this.dispatch(sock, jid, content, {}, attempt);
       // The receipt names the caption only when it went: audio (a URL that named no type) carries none.
       const caption = (content as { caption?: string }).caption;
-      return this.sentResult(sent, jid, caption ?? `[${media.mimetype}]`);
+      const mime = "sticker" in content ? "image/webp" : media.mimetype;
+      return this.sentResult(sent, jid, caption ?? `[${mime}]`);
     });
   }
 
@@ -567,6 +568,7 @@ export class AccountSends {
             asDocument: payload.asDocument,
             asVoice: payload.asVoice,
             asGif: payload.asGif,
+            asSticker: payload.asSticker === true,
             ...(payload.sha256 === undefined ? {} : { sha256: payload.sha256 }),
             ...(payload.pinned === undefined ? {} : { pinned: payload.pinned }),
           },
