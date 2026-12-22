@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.14.0
+
+- **The first search after a quiet spell is fast again.** An idle embedding model takes up to a few seconds to load, longer than the 1.5 s a search waits, so that search could match words alone. An assistant connecting, or calling `list_chats`, `find_contact`, `list_contacts`, `read_messages` or `catch_up`, now wakes the model ahead of it: 61–75 ms instead of 608–654 ms on a 42k-message archive with `bge-m3`. The model stays loaded for more of the day; a program's session never wakes it this way ([recall](https://github.com/razvangirgiz/wazap/blob/v1.14.0/docs/recall.md)).
+- **claude.ai gets text answers.** It names itself `Anthropic/ClaudeAI`, which wazap did not recognise as an assistant, so each answer also carried its structured copy. A client that sends `server/discover` or `ping` before `initialize` now keeps its name too, over stdio, the bridge and `wazap proxy`. `WAZAP_ANSWER_FORMAT=full` restores structured answers for every session.
+- **The server log says when, and which tool.** Every line of an HTTP server's log starts with the time in UTC, and a `tools/call` line carries `tool=<name>`, never its arguments. A script that reads the log by position needs the new fields.
+- **WebP stickers.** `send_message` with `as: "sticker"` sends a WebP as a native WhatsApp sticker, animated ones included. A sticker carries no caption, and any other file type is refused. Thanks @miloics-dev.
+- **Find a message by its bare ID.** `get_message` and `get_media` accept the WhatsApp stanza ID alone, such as `3EB0C431D2A8F7E90B12`, when exactly one stored message has it. Writes, replies and forwards still need the full `message_id`. Thanks @bucketphobia.
+- **Upgrade.** Database schema 14 adds one index and changes no rows. Wazap makes a pre-migration copy first; keep it for rollback, because an older wazap refuses the new schema.
+
 ## 1.13.0
 
 - **Continue a local investigation.** Follow the next page of independent leads, optionally filtering by words in the evidence. Each page rechecks the current source permissions.
