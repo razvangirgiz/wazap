@@ -51,7 +51,7 @@ export type CredentialKind = "oauth" | "token" | "local" | "anonymous";
 /**
  * The names assistants' MCP clients give in initialize's clientInfo, as the
  * owner's log shows them: Claude Code (`claude-code`), claude.ai and Claude
- * Desktop (`claude-ai`, `Claude …`), Codex (`codex-mcp-client`, `codex…`),
+ * Desktop (`Anthropic/ClaudeAI`, `claude-ai`, `Claude …`), Codex (`codex-mcp-client`, `codex…`),
  * Cursor (`cursor-vscode`, `cursor…`), ChatGPT (`openai-mcp`, `ChatGPT…`),
  * Gemini CLI (`gemini-cli…`), Hermes (`hermes-agent…`), OpenClaw (`openclaw…`),
  * Antigravity (`antigravity…`), Windsurf (`windsurf…`), OpenCode (`opencode…`)
@@ -59,6 +59,7 @@ export type CredentialKind = "oauth" | "token" | "local" | "anonymous";
  */
 const ASSISTANT_NAMES: readonly RegExp[] = [
   /^claude(?:$|[-_. ])/i,
+  /^anthropic\/claude/i,
   /^codex/i,
   /^cursor/i,
   /^openai(?:$|[-_. ])/i,

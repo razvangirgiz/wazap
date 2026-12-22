@@ -1232,6 +1232,8 @@ export interface WhatsAppApi {
     limit: number,
     opts?: SearchOptions
   ): Promise<Synced<RecallAnswer>>;
+  /** Wake the meaning-search model ahead of a search, without waiting; optional, so stand-ins need not implement it. */
+  warmRecall?(): void;
   /** Visual image search over locally indexed photos; optional, so stand-ins need not implement it. */
   searchByImage?(
     query: { filePath?: string; buffer?: Buffer; mime?: string; messageId?: string },

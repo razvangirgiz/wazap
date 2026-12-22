@@ -58,6 +58,13 @@ const RECALL_RECENCY_HALF_LIFE_MS = 30 * 86_400_000;
 /** How long a search waits for its query's embedding (a sidecar starting cold takes longer) before it answers by words. */
 const RECALL_QUERY_WAIT_MS = 1_500;
 
+/**
+ * A model asked for something this recently is taken to be awake. Well under
+ * any idle window it may sleep after: ours (EMBED_IDLE_MS) or an external
+ * server's own (llama-server's --sleep-idle-seconds), which wazap cannot see.
+ */
+const MODEL_AWAKE_MS = 60_000;
+
 /** How long the recall status reuses its count of stored vectors. */
 const VECTOR_COUNT_TTL_MS = 10_000;
 
@@ -101,6 +108,8 @@ export class AccountRecall {
   private readonly queryFlights = new Map<string, Promise<number[] | undefined>>();
   /** The sidecar starts on the first embedding call, never at boot. */
   private recallEngineP: Promise<EmbedEngine> | null = null;
+  /** When the model was last asked to embed anything, in ms. */
+  private modelAskedAt = 0;
   /** RECALL_QUERY_WAIT_MS; a field so a test can shorten the budget. */
   private recallQueryWaitMs = RECALL_QUERY_WAIT_MS;
 
@@ -561,7 +570,26 @@ export class AccountRecall {
     }
   }
 
+  /**
+   * Wake the model ahead of the search that will need it. One that went to
+   * sleep idle takes seconds to load, past RECALL_QUERY_WAIT_MS, so the first
+   * search after a quiet spell would match words alone. Called when an
+   * assistant connects and when it looks a person or a chat up. Never waited
+   * on and never an error: the search itself says what is wrong.
+   */
+  warmModel(): void {
+    const wake = async (): Promise<void> => {
+      if (this.host.stopped() || Date.now() - this.modelAskedAt < MODEL_AWAKE_MS) return;
+      const { state, indexed } = this.recallStatus();
+      // Nothing to search by meaning yet, or recall off or failing: no reason to load a model.
+      if (indexed === 0 || state === "off" || state === "degraded") return;
+      await this.recallEmbed(["warm-up"], "query");
+    };
+    void wake().catch(() => {});
+  }
+
   private async recallEmbed(texts: string[], kind: "query" | "document"): Promise<number[][]> {
+    this.modelAskedAt = Date.now();
     const engine = await this.recallEngine();
     return engine.embed(texts, kind);
   }

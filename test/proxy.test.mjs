@@ -187,3 +187,26 @@ test("a proxy that sits idle before initialize still negotiates text format for 
     await s.close();
   }
 });
+
+test("a client that probes with server/discover before initialize still gets text answers through the proxy", async () => {
+  const s = scene();
+  try {
+    await holder(s);
+    const p = s.start(["proxy"]);
+    const { request, notify } = mcpClient(p.child);
+    const probe = await request("server/discover", {});
+    assert.equal(probe.error.code, -32601);
+    const init = await request("initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "antigravity-client", version: "1.0.0" },
+    });
+    assert.equal(init.error, undefined, JSON.stringify(init.error));
+    notify("notifications/initialized");
+    const tools = await request("tools/list", {});
+    assert.ok(tools.result.tools.length > 0);
+    assert.deepEqual(tools.result.tools.filter((tool) => tool.outputSchema !== undefined), []);
+  } finally {
+    await s.close();
+  }
+});

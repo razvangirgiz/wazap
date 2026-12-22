@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { log } from "./logger.js";
+import { CALLABLE_TOOL_NAMES } from "./tools.js";
 
 const ROUTES = new Set([
   "/mcp",
@@ -33,6 +34,14 @@ const RPC_METHODS = new Set([
   "notifications/progress",
   "notifications/roots/list_changed",
 ]);
+
+const TOOLS = new Set(CALLABLE_TOOL_NAMES);
+
+/** Which tool a tools/call names, when it is one of ours: anything else a caller wrote there is not repeated. */
+function toolLabel(body: unknown): string {
+  const name = (body as { params?: { name?: unknown } | null }).params?.name;
+  return typeof name === "string" && TOOLS.has(name) ? name : "other";
+}
 
 /** Human labels are bounded, single-line printable text, never raw log fields. */
 export function logLabel(value: string, limit = 60): string {
@@ -69,7 +78,7 @@ function countBytes(res: Response): () => number {
   return () => bytes;
 }
 
-/** Only known route and RPC names are logged: queries and arbitrary paths may contain credentials. */
+/** Only known route, RPC and tool names are logged: queries and arbitrary paths may contain credentials. */
 export function httpRequestLog(req: Request, res: Response, next: NextFunction): void {
   const start = Date.now();
   const bytes = countBytes(res);
@@ -81,12 +90,13 @@ export function httpRequestLog(req: Request, res: Response, next: NextFunction):
     const value: unknown =
       req.body && typeof req.body === "object" ? (req.body as { method?: unknown }).method : undefined;
     const rpc = value === undefined ? "-" : typeof value === "string" && RPC_METHODS.has(value) ? value : "other";
+    const tool = rpc === "tools/call" ? ` tool=${toolLabel(req.body)}` : "";
     const accept = req.headers.accept ?? "";
     const formats =
       [accept.includes("application/json") ? "json" : null, accept.includes("text/event-stream") ? "sse" : null]
         .filter(Boolean)
         .join("+") || "other";
-    return `HTTP ${method} ${route} rpc=${rpc} ${req.headers.authorization ? "auth" : "noauth"} accept="${formats}"`;
+    return `HTTP ${method} ${route} rpc=${rpc}${tool} ${req.headers.authorization ? "auth" : "noauth"} accept="${formats}"`;
   };
   res.on("finish", () => {
     const agent = logLabel(req.headers["user-agent"] ?? "");

@@ -20,7 +20,7 @@ import { WazapError, asWazapError } from "./errors.js";
 import { clockLabel, formatAge } from "./format.js";
 import { normalizePhone } from "./ids.js";
 import { lockHolder, releaseLock, writeLock } from "./lock.js";
-import { log, logError, say } from "./logger.js";
+import { log, logError, say, stampLogs } from "./logger.js";
 import { logoutAccount, logoutLines, type LogoutOutcome } from "./logout.js";
 import type { RecallSettings } from "./recall/types.js";
 import { SUPERVISORS, fetchHealth, readService, reinstallCommand, serviceHolding, serviceStopMs, tunnelsTo, type Supervisor } from "./service.js";
@@ -646,6 +646,7 @@ export async function runServe(config: Config): Promise<void> {
     { ACCOUNTS_STOP_MS, drainHttpEndpoints, drainWithin, HTTP_DRAIN_MS, runHttp, runStdio, startLoopbackEndpoint },
   ] = await Promise.all([import("./account-hub.js"), import("./server.js")]);
 
+  if (config.transport === "http") stampLogs();
   let hub: AccountHub;
   try {
     hub = new AccountHub(config, AccountRegistry.load(config.dataDir));

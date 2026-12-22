@@ -12,6 +12,13 @@ still starting after 1.5 s — `search` matches the words only and says so
 (`mode: "keyword_fallback"`, with `recall_unavailable` naming the cause and, for
 recall off, the command that turns it on).
 
+An idle model is unloaded: by wazap after 30 minutes, or by an external
+server's own rule (`llama-server --sleep-idle-seconds`). Loading it again takes
+up to a few seconds, so wazap wakes it ahead of the search: when an assistant
+connects, and when one calls `list_chats`, `find_contact`, `list_contacts`,
+`read_messages` or `catch_up`. It does so at most once a minute, only when
+messages are already indexed, and never for a program's session.
+
 Cached connectors use the same search, including meaning. `match` defaults to `auto`: natural
 questions use hybrid retrieval, while codes, URLs, email addresses and fully
 quoted literals use exact matching without starting the embedding model.

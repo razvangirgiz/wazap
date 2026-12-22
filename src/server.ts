@@ -11,7 +11,7 @@ import { isInitializeRequest, LATEST_PROTOCOL_VERSION } from "@modelcontextproto
 import type { Request, Response, NextFunction } from "express";
 import type { AccountBinding, AccountSource } from "./account-hub.js";
 import { WAZAP_VERSION, paths, visualIndexOn, writesHints, type Config } from "./config.js";
-import { answerFormatFor, possibleFormats, type AnswerFormat, type CredentialKind } from "./client-name.js";
+import { answerFormatFor, isAssistantName, possibleFormats, type AnswerFormat, type CredentialKind } from "./client-name.js";
 import { APPROVE_PATH, OAUTH_SCOPES, WazapOAuthProvider } from "./oauth.js";
 import { loadSkills, registerSkillPrompts, skillInstructions } from "./skills.js";
 import type { CallTracker } from "./tool-runtime.js";
@@ -311,15 +311,22 @@ function draftIdentity(owner: string, access: { localFiles: boolean; oauthClient
   return access.oauthClient === undefined ? owner : `oauth:${access.oauthClient}`;
 }
 
+/** An assistant connecting is the earliest sign of a search to come: time for the model behind it to load. */
+function warmForAssistant(hub: AccountSource, clientName: unknown): void {
+  if (!isAssistantName(clientName)) return;
+  for (const { wa } of hub.bindings()) wa.warmRecall?.();
+}
+
 /**
  * The local client's session. Its server is built once the client's
  * initialize has said who it is, so an assistant gets its answers as text
  * (client-name.ts) like any other session; until then nothing is answered.
  */
 export async function runStdio(hub: AccountSource, config: Config): Promise<void> {
-  await serveOnHello(new StdioServerTransport(), (client) =>
-    buildMcpServer(hub, config, true, true, { format: answerFormatFor(config.answerFormat, client?.name) })
-  );
+  await serveOnHello(new StdioServerTransport(), (client) => {
+    warmForAssistant(hub, client?.name);
+    return buildMcpServer(hub, config, true, true, { format: answerFormatFor(config.answerFormat, client?.name) });
+  });
   log("MCP server ready on stdio.");
 }
 
@@ -631,11 +638,9 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
   const ids = sessionIds(paths(config.dataDir).sessionKeyFile);
   /** What a session for this request's credential is handed, in this answer format: its tools, workflows and instructions. */
   const shapeOf = (req: AuthedRequest, format: AnswerFormat): SessionShape => sessionShape(hub, config, req.mcpWrite === true, req.localFiles === true, format);
-  /** An initialize's answer format: from the client it names, whatever credential it holds. */
-  const formatOf = (req: AuthedRequest): AnswerFormat => {
-    const client = (req.body as { params?: { clientInfo?: { name?: unknown } } } | undefined)?.params?.clientInfo?.name;
-    return answerFormatFor(config.answerFormat, client);
-  };
+  /** The name the client gives itself in an initialize, whatever credential it holds: what its answer format goes by. */
+  const clientNameOf = (req: Request): unknown =>
+    (req.body as { params?: { clientInfo?: { name?: unknown } } } | undefined)?.params?.clientInfo?.name;
   /**
    * The shape a session id was minted with, if it was minted for this owner:
    * a later request does not say which client it is, so each format the
@@ -753,8 +758,10 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
       }
 
       if (!transport && isInitializeRequest(body)) {
-        const shape = shapeOf(req as AuthedRequest, formatOf(req as AuthedRequest));
+        const client = clientNameOf(req);
+        const shape = shapeOf(req as AuthedRequest, answerFormatFor(config.answerFormat, client));
         logInitialize(req as AuthedRequest, shape.format);
+        warmForAssistant(hub, client);
         transport = await openSession(req as AuthedRequest, owner, shape);
         noteSessionOutcome(res, "new");
       } else if (!transport && typeof sessionId === "string") {
