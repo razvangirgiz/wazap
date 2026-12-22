@@ -109,6 +109,8 @@ export interface ToolDef {
   /** Registered only in a session that can write, and refused on an account that cannot. */
   write: boolean;
   hints: ToolHints;
+  /** A lookup an assistant often makes just before a search: calling it wakes the meaning-search model. */
+  leadsToSearch?: boolean;
   /** Per-tool budget, separate from the account's write budget. */
   rate?: number;
   handler: (args: ToolArgs, ctx: ToolCtx) => Promise<ToolResult>;
@@ -340,6 +342,8 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
               resolveArgs = { ...parsed, account_id: ref.accountId };
             }
             resolved = resolveToolAccount(hub, resolveArgs, def);
+            // Assistants only (their sessions are the text ones): a program polling on a timer would keep the model loaded for nobody.
+            if (text && def.leadsToSearch === true) resolved.wa.warmRecall?.();
             // A writable account registers tools for the session, not permission to
             // touch every account. Gate before draft/media/group preflight work.
             const live = def.write ? hub.recordOnDisk(resolved.id) : undefined;

@@ -1243,6 +1243,10 @@ export class WhatsAppService implements WhatsAppApi {
     return this.recallIndex.recall(query, chatId, limit, opts);
   }
 
+  warmRecall(): void {
+    this.recallIndex.warmModel();
+  }
+
   searchByImage(
     query: { filePath?: string; buffer?: Buffer; mime?: string; messageId?: string },
     mode: VisualSearchMode,

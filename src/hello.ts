@@ -8,7 +8,7 @@
  * listening all along.
  */
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { isInitializeRequest, type Implementation, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, isInitializeRequest, isJSONRPCRequest, type Implementation, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { withCode } from "./error-code.js";
 import { log } from "./logger.js";
 
@@ -61,8 +61,23 @@ class HeldTransport implements Transport {
 }
 
 /**
+ * The answer to a request that may come ahead of the initialize, the one the
+ * built server would give: a client of a newer protocol asks `server/discover`
+ * first and falls back to initialize when refused, and a ping may come at any
+ * time. Building the server for either would serve that client unnamed, an
+ * assistant getting a program's answers; holding it would leave both waiting.
+ */
+function answerBeforeHello(message: JSONRPCMessage): JSONRPCMessage | undefined {
+  if (!isJSONRPCRequest(message)) return undefined;
+  if (message.method === "ping") return { jsonrpc: "2.0", id: message.id, result: {} };
+  if (message.method !== "server/discover") return undefined;
+  return { jsonrpc: "2.0", id: message.id, error: { code: ErrorCode.MethodNotFound, message: "Method not found" } };
+}
+
+/**
  * Start `transport` now and serve it with what `build` makes from the client
- * the first message names (undefined when that message is not an initialize).
+ * the first message names (undefined when that message is not an initialize;
+ * what answerBeforeHello answers does not count as one).
  * Returns once the transport is reading, not when a client arrives; a build
  * that fails is logged and `onFailure` decides what follows.
  */
@@ -77,6 +92,11 @@ export async function serveOnHello(
     hello = resolve;
   });
   transport.onmessage = (message) => {
+    const early = held.length === 0 ? answerBeforeHello(message) : undefined;
+    if (early !== undefined) {
+      transport.send(early).catch(onFailure);
+      return;
+    }
     held.push(message);
     if (held.length === 1) hello(message);
   };

@@ -24,6 +24,7 @@ test("assistants' clients get text; programs and unknown clients keep full, over
   for (const name of [
     "claude-code",
     "claude-ai",
+    "Anthropic/ClaudeAI",
     "Claude Desktop",
     "claude.ai",
     "codex-mcp-client",
@@ -45,7 +46,7 @@ test("assistants' clients get text; programs and unknown clients keep full, over
     assert.equal(answerFormatFor("auto", name), "text", name);
     assert.equal(answerFormatFor(undefined, name), "text", `${name}, the setting unset`);
   }
-  for (const name of ["acme-crm", "mcp-inspector", "n8n-mcp-client", "wazap-bridge", "wazap-proxy", "hermes-probe", "hermi-brief", "rmcp", "claudette", "node", "", undefined, 7]) {
+  for (const name of ["acme-crm", "mcp-inspector", "n8n-mcp-client", "wazap-bridge", "wazap-proxy", "hermes-probe", "hermi-brief", "rmcp", "anthropic-sdk", "claudette", "node", "", undefined, 7]) {
     assert.equal(isAssistantName(name), false, String(name));
     assert.equal(answerFormatFor("auto", name), "full", String(name));
   }

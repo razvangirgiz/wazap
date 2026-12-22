@@ -211,14 +211,16 @@ what crosses the tunnel: each `initialize` logs the client's own name and
 version, the protocol version, the kind of credential (`oauth`, `token`,
 `local` or `anonymous`, never which one), the `Host` it came through and the
 answer format the session got (`answers=text` for an assistant, `full`
-otherwise; see `WAZAP_ANSWER_FORMAT` in [settings](settings.md)); each
+otherwise; see `WAZAP_ANSWER_FORMAT` in [settings](settings.md)); a
+`tools/call` line names the tool, never its arguments; each
 request line ends with the body bytes sent, their encoding (`gzip` or
 `identity`) and what became of the session (`new`, `reused`, `revived`,
-`lost`). For example:
+`lost`). Every line of an HTTP server's log starts with the time, in UTC. For
+example:
 
 ```text
-MCP initialize: client="claude-ai 0.1.0" protocol=2025-06-18 credential=oauth host=wazap.example.com answers=text
-HTTP POST /mcp rpc=tools/list auth accept="json+sse" -> 200 (3ms) bytes=10953 enc=gzip session=reused client="node"
+[wazap] 2026-12-22T01:17:03.120Z MCP initialize: client="Anthropic/ClaudeAI 1.0.0" protocol=2025-11-25 credential=oauth host=wazap.example.com answers=text
+[wazap] 2026-12-22T01:17:04.310Z HTTP POST /mcp rpc=tools/call tool=search auth accept="json+sse" -> 200 (52ms) bytes=1417 enc=gzip session=reused client="node"
 ```
 
 ## Self-host

@@ -544,6 +544,7 @@ function tool<S extends z.ZodRawShape>(def: {
   write: boolean;
   changeFeed?: boolean;
   visualIndex?: boolean;
+  leadsToSearch?: boolean;
   rate?: number;
   handler: (args: z.infer<z.ZodObject<S>>, ctx: ToolCtx) => Promise<ToolResult>;
 }): ToolDef {
@@ -738,6 +739,7 @@ function guide(topic: LearnTopic | undefined, legacyReads: boolean): string {
 // The digest itself is src/catchup.ts; each account's side is catchup-scan.ts.
 const CATCH_UP: ToolDef = tool({
   name: "catch_up",
+  leadsToSearch: true,
   title: "Catch up on what the user missed",
   description: `Missed, all accounts. Waiting: open asks within waiting_days (default 7), whatever the window. account_id narrows it to one account; get_status names them. A lost answer: since: "previous". Rest: more.cursor.`,
   schema: CATCHUP_INPUT,
@@ -820,6 +822,7 @@ const TOOLS: readonly ToolDef[] = [
 
   tool({
     name: "list_chats",
+    leadsToSearch: true,
     title: "List WhatsApp chats",
     description: `Conversations, most recently active first: chat_id, name, type, unread count, last message, and whether archived, pinned, muted or left. Use it to find a chat_id.`,
     schema: {
@@ -846,6 +849,7 @@ const TOOLS: readonly ToolDef[] = [
 
   tool({
     name: "read_messages",
+    leadsToSearch: true,
     title: "Read messages from a WhatsApp chat",
     description: `One chat, oldest to newest. Latest, older with before (asks phone beyond local history), or since/after through until. chat_id "status" reads stories.`,
     schema: {
@@ -1491,6 +1495,7 @@ const TOOLS: readonly ToolDef[] = [
 
   tool({
     name: "find_contact",
+    leadsToSearch: true,
     title: "Find who the user means",
     description: `Who a name, nickname, relationship ("mama"), filed detail ("AP-123"), group, number or id means, before drafting. resolved: contact.chat_id, with number, note, tags, details and, when writing, context. ambiguous or not_found: ask the user; never guess. Several accounts: see fix. tag: its people.`,
     schema: {
@@ -1520,6 +1525,7 @@ const TOOLS: readonly ToolDef[] = [
 
   tool({
     name: "list_contacts",
+    leadsToSearch: true,
     title: "List the phone's address book",
     description: `The phone's address book on one account, a page at a time: saved name, phone (E.164), chat_id, contact_id, and when the last direct message was and its direction. No message words; #private people left out. address_book_synced false: not arrived yet.`,
     schema: LIST_CONTACTS_INPUT,
@@ -2170,10 +2176,13 @@ async function mediaBatch(asked: readonly string[], args: MediaArgs, ctx: ToolCt
 }
 
 // A single registrar owns every session's shared work and rate budgets.
-export const registerTools = createToolRegistrar([
+const CALLABLE_TOOLS: readonly ToolDef[] = [
   ...TOOLS,
   ...legacyReadTools(TOOLS).map((definition) => ({ ...definition, legacyRead: true })),
-]);
+];
+export const registerTools = createToolRegistrar(CALLABLE_TOOLS);
+/** Every name a call may carry, the compatibility ones no list shows included. */
+export const CALLABLE_TOOL_NAMES: readonly string[] = CALLABLE_TOOLS.map((t) => t.name);
 
 
 /** Shared chat_id (single or multi-chat) resolution for `search` and `search_by_image`. */
