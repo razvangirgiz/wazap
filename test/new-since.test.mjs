@@ -319,8 +319,29 @@ test("the content hash pins what it leaves out: each of those fields can change 
     scanLengths: [[1, 2], [3, 4]],
     firstScanSidecar: [bytes(1), bytes(2)],
     firstScanLength: [1, 2],
-    mediaKeyDomain: [1, 2],
   };
+  // What is left of a context with only mediaDomainInfo when this Baileys does not know the field.
+  assert.notDeepEqual(encode(image({ contextInfo: {} })), encode(image()));
+  assert.equal(hash(image({ contextInfo: {} })), hash(image()), "an empty context adds no content");
+  // rc14 carries the domain on the image. In 7.3.1 it moved into contextInfo with the media key.
+  if ("mediaKeyDomain" in proto.Message.ImageMessage.prototype) {
+    variants.mediaKeyDomain = [1, 2];
+  } else {
+    const withDomain = (mediaDomainInfo, stanzaId) => image({ contextInfo: { mediaDomainInfo, stanzaId } });
+    for (const [field, one, two] of [
+      ["mediaKeyDomain", 1, 2],
+      ["e2EeMediaKey", bytes(1), bytes(2)],
+    ]) {
+      const a = withDomain({ [field]: one });
+      const b = withDomain({ [field]: two });
+      assert.notDeepEqual(encode(a), encode(b), `${field} is encoded in mediaDomainInfo`);
+      assert.equal(hash(a), hash(b), field);
+      assert.equal(hash(a), hash(image()), "media metadata alone adds no content");
+    }
+    const domain = { mediaKeyDomain: 1 };
+    assert.equal(hash(withDomain(domain, "Q")), hash(image({ contextInfo: { stanzaId: "Q" } })));
+    assert.notEqual(hash(withDomain(domain, "Q")), hash(withDomain(domain, "R")), "the quote still counts");
+  }
   // streamingSidecar belongs to audio and video messages, the rest to the image message.
   const carrying = (field, value) => (field === "streamingSidecar" ? { videoMessage: { mimetype: "video/mp4", caption: "meniul", [field]: value } } : image({ [field]: value }));
   for (const [field, [one, two]] of Object.entries(variants)) {
