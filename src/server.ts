@@ -11,7 +11,7 @@ import { isInitializeRequest, LATEST_PROTOCOL_VERSION } from "@modelcontextproto
 import type { Request, Response, NextFunction } from "express";
 import type { AccountBinding, AccountSource } from "./account-hub.js";
 import { WAZAP_VERSION, paths, visualIndexOn, writesHints, type Config } from "./config.js";
-import { answerFormatFor, isAssistantName, possibleFormats, type AnswerFormat, type CredentialKind } from "./client-name.js";
+import { answerFormatFor, isAssistantName, possibleFormats, revivedAssistant, type AnswerFormat, type CredentialKind } from "./client-name.js";
 import { APPROVE_PATH, OAUTH_SCOPES, WazapOAuthProvider } from "./oauth.js";
 import { loadSkills, registerSkillPrompts, skillInstructions } from "./skills.js";
 import type { CallTracker } from "./tool-runtime.js";
@@ -77,6 +77,8 @@ interface SessionOpts {
   shape?: SessionShape;
   /** The answer format, when no shape is given (stdio): `full` when absent. */
   format?: AnswerFormat;
+  /** See RegisterOpts.assistant. */
+  assistant?: boolean;
 }
 
 /**
@@ -97,6 +99,7 @@ function buildMcpServer(hub: AccountSource, config: Config, allowWrite: boolean,
     allowLocalFiles,
     legacyReads: shape.legacyReads,
     format: shape.format,
+    assistant: opts.assistant === true,
     changeFeed: shape.changeFeed,
     visualIndex: shape.visualIndex,
     ...(links === null ? {} : { mediaLinks: links }),
@@ -325,7 +328,7 @@ function warmForAssistant(hub: AccountSource, clientName: unknown): void {
 export async function runStdio(hub: AccountSource, config: Config): Promise<void> {
   await serveOnHello(new StdioServerTransport(), (client) => {
     warmForAssistant(hub, client?.name);
-    return buildMcpServer(hub, config, true, true, { format: answerFormatFor(config.answerFormat, client?.name) });
+    return buildMcpServer(hub, config, true, true, { format: answerFormatFor(config.answerFormat, client?.name), assistant: isAssistantName(client?.name) });
   });
   log("MCP server ready on stdio.");
 }
@@ -656,7 +659,7 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
    * the transport has its id (a fresh one signed with its owner and shape, or
    * the one being revived).
    */
-  const openSession = async (req: AuthedRequest, owner: string, shape: SessionShape, revivedId?: string): Promise<McpTransport> => {
+  const openSession = async (req: AuthedRequest, owner: string, shape: SessionShape, assistant: boolean, revivedId?: string): Promise<McpTransport> => {
     const { WebStandardStreamableHTTPServerTransport } = await loadTransportModule();
     const transport: McpTransport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: () => revivedId ?? ids.mint(owner, shape.fingerprint),
@@ -675,6 +678,7 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
       stopping: stopping.signal,
       calls,
       shape,
+      assistant,
     });
     await server.connect(transport);
     return transport;
@@ -713,7 +717,7 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
     let pending = reviving.get(sid);
     if (pending === undefined) {
       pending = (async () => {
-        const transport = await openSession(req, owner, shape, sid);
+        const transport = await openSession(req, owner, shape, revivedAssistant(config.answerFormat, shape.format), sid);
         try {
           await replayHandshake(transport, sid, revivedProtocolVersion(req.headers["mcp-protocol-version"]));
         } catch (err) {
@@ -762,7 +766,7 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
         const shape = shapeOf(req as AuthedRequest, answerFormatFor(config.answerFormat, client));
         logInitialize(req as AuthedRequest, shape.format);
         warmForAssistant(hub, client);
-        transport = await openSession(req as AuthedRequest, owner, shape);
+        transport = await openSession(req as AuthedRequest, owner, shape, isAssistantName(client));
         noteSessionOutcome(res, "new");
       } else if (!transport && typeof sessionId === "string") {
         const shape = revivable(req as AuthedRequest, owner, sessionId);

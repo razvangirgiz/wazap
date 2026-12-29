@@ -47,6 +47,26 @@ test("a ping ahead of the initialize is answered; one after it reaches the serve
   assert.deepEqual(seen.received, ["initialize", "ping"]);
 });
 
+test("Antigravity's handshake, a notification between server/discover and the initialize, still names it", async () => {
+  // As antigravity-client v1.0.0 sends it.
+  const seen = await hello([
+    { jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: { "io.modelcontextprotocol/clientInfo": { name: "antigravity-client", version: "v1.0.0" } } } },
+    { jsonrpc: "2.0", method: "notifications/roots/list_changed", params: {} },
+    initialize,
+    { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
+    { jsonrpc: "2.0", id: 10, method: "tools/list", params: {} },
+  ]);
+  assert.deepEqual(seen.sent.map((message) => [message.id, message.error?.code]), [[1, -32601]]);
+  assert.deepEqual(seen.built, ["antigravity-client"]);
+  assert.deepEqual(seen.received, ["notifications/roots/list_changed", "initialize", "notifications/initialized", "tools/list"], "nothing is lost, and the order holds");
+});
+
+test("a ping after an early notification is answered while the client has yet to say who it is", async () => {
+  const seen = await hello([{ jsonrpc: "2.0", method: "notifications/roots/list_changed" }, { jsonrpc: "2.0", id: "p", method: "ping" }, initialize]);
+  assert.deepEqual(seen.sent, [{ jsonrpc: "2.0", id: "p", result: {} }]);
+  assert.deepEqual(seen.built, ["antigravity-client"]);
+});
+
 test("a client that never initializes is still served, unnamed", async () => {
   const seen = await hello([{ jsonrpc: "2.0", id: 1, method: "tools/list" }]);
   assert.deepEqual(seen.sent, []);

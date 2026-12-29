@@ -93,6 +93,16 @@ export function answerFormatFor(setting: AnswerFormatSetting | undefined, client
   return isAssistantName(clientName) ? "text" : "full";
 }
 
+/**
+ * Whether a revived session is an assistant's. It never says its name again,
+ * so its format speaks for it, but only when the client's name chose that
+ * format (`auto`): under a fixed one an assistant and a program look the same,
+ * and the session counts as a program's.
+ */
+export function revivedAssistant(setting: AnswerFormatSetting | undefined, format: AnswerFormat): boolean {
+  return setting !== "text" && setting !== "full" && format === "text";
+}
+
 /** The formats a session minted under this setting may have: what a revival tries, in order. */
 export function possibleFormats(setting: AnswerFormatSetting | undefined): readonly AnswerFormat[] {
   return setting === "text" || setting === "full" ? [setting] : ["text", "full"];

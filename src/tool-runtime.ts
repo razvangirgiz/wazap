@@ -125,6 +125,8 @@ export interface RegisterOpts {
    * carries structured content, only its text and image blocks. `full` when absent.
    */
   format?: AnswerFormat;
+  /** The client is an assistant (client-name.ts), whatever its answer format: its lookups wake the meaning-search model. */
+  assistant?: boolean;
   allowWrite: boolean;
   /** WAZAP_CHANGE_FEED is on: the tools marked `changeFeed` are registered (unless the format is `text`). */
   changeFeed?: boolean;
@@ -342,8 +344,8 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
               resolveArgs = { ...parsed, account_id: ref.accountId };
             }
             resolved = resolveToolAccount(hub, resolveArgs, def);
-            // Assistants only (their sessions are the text ones): a program polling on a timer would keep the model loaded for nobody.
-            if (text && def.leadsToSearch === true) resolved.wa.warmRecall?.();
+            // Assistants only: a program polling on a timer would keep the model loaded for nobody.
+            if (opts.assistant === true && def.leadsToSearch === true) resolved.wa.warmRecall?.();
             // A writable account registers tools for the session, not permission to
             // touch every account. Gate before draft/media/group preflight work.
             const live = def.write ? hub.recordOnDisk(resolved.id) : undefined;
