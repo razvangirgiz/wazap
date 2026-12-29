@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.15.0
+
+- **Antigravity gets text answers.** It sends a notification between `server/discover` and `initialize`, and wazap took that for the first message, so its session stayed unnamed and each answer also carried its structured copy. A notification ahead of `initialize` no longer costs any client its name, over stdio, the bridge and `wazap proxy`.
+- **The search model wakes for assistants, whatever their answer format.** Under `WAZAP_ANSWER_FORMAT=full` an assistant's lookups did not wake it, and under `text` a program's did. After a restart, a session under a fixed format wakes it again once the client reconnects.
+- **What happened after the match.** The optional [investigation tool](https://github.com/razvangirgiz/wazap/blob/v1.15.0/docs/investigate.md#what-happened-next) answers questions like "What happened with the invoice?" with up to five later texts per chat, in up to three chats. They are leads to check: a later message can change the subject. `outcome: false` keeps the ordinary search.
+- **`new_since` stays quiet when only a media key is refreshed.** Newer WhatsApp messages carry the key in a new place, and the change feed could list an unchanged photo again. A message stored with an empty context may still be listed once more if WhatsApp delivers it again.
+- **Upgrade.** The database schema and the settings are unchanged.
+
 ## 1.14.0
 
 - **The first search after a quiet spell is fast again.** An idle embedding model takes up to a few seconds to load, longer than the 1.5 s a search waits, so that search could match words alone. An assistant connecting, or calling `list_chats`, `find_contact`, `list_contacts`, `read_messages` or `catch_up`, now wakes the model ahead of it: 61–75 ms instead of 608–654 ms on a 42k-message archive with `bge-m3`. The model stays loaded for more of the day; a program's session never wakes it this way ([recall](https://github.com/razvangirgiz/wazap/blob/v1.14.0/docs/recall.md)).
