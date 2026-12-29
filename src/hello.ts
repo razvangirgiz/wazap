@@ -2,10 +2,10 @@
  * A server built only once its client has said who it is. Over stdio the
  * server exists before any message, but what it lists and answers depends on
  * the client (an assistant gets its answers as text, client-name.ts), so the
- * transport is started first, its first message (the initialize) read, and the
- * server that answers it built from the client it names. That message and
- * every one after it then reach the server in order, as if it had been
- * listening all along.
+ * transport is started first, its first request (the initialize) read, and the
+ * server that answers it built from the client it names. That request, any
+ * notification ahead of it and every message after it then reach the server in
+ * order, as if it had been listening all along.
  */
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { ErrorCode, isInitializeRequest, isJSONRPCRequest, type Implementation, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
@@ -76,8 +76,10 @@ function answerBeforeHello(message: JSONRPCMessage): JSONRPCMessage | undefined 
 
 /**
  * Start `transport` now and serve it with what `build` makes from the client
- * the first message names (undefined when that message is not an initialize;
- * what answerBeforeHello answers does not count as one).
+ * the first request names (undefined when that request is not an initialize;
+ * what answerBeforeHello answers does not count as one). A notification names
+ * nobody, so one that comes ahead of it (Antigravity sends
+ * `notifications/roots/list_changed`) is held for the server, not taken for it.
  * Returns once the transport is reading, not when a client arrives; a build
  * that fails is logged and `onFailure` decides what follows.
  */
@@ -87,18 +89,21 @@ export async function serveOnHello(
   onFailure: (err: unknown) => void = (err) => log(`MCP session could not start${withCode(err)}`)
 ): Promise<void> {
   const held: JSONRPCMessage[] = [];
+  let greeted = false;
   let hello: (message: JSONRPCMessage) => void = () => {};
   const first = new Promise<JSONRPCMessage>((resolve) => {
     hello = resolve;
   });
   transport.onmessage = (message) => {
-    const early = held.length === 0 ? answerBeforeHello(message) : undefined;
+    const early = greeted ? undefined : answerBeforeHello(message);
     if (early !== undefined) {
       transport.send(early).catch(onFailure);
       return;
     }
     held.push(message);
-    if (held.length === 1) hello(message);
+    if (greeted || !isJSONRPCRequest(message)) return;
+    greeted = true;
+    hello(message);
   };
   await transport.start();
   void first
