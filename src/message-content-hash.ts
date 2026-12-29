@@ -55,10 +55,11 @@ const unwrapped = (message: Node | null): Node | null => {
   return current;
 };
 
-// A refreshed media key can add contextInfo to a message that had none.
+// A refreshed media key can add contextInfo to a message that had none. A
+// Baileys that does not know mediaDomainInfo decodes that context as empty.
 // Keep any other context, including quotes and mentions.
 const onlyMediaDomain = (value: unknown): boolean =>
-  value !== null && typeof value === "object" && "mediaDomainInfo" in value && Object.keys(value).length === 1;
+  value !== null && typeof value === "object" && Object.keys(value).every((key) => key === "mediaDomainInfo");
 
 const stable = (value: unknown, depth: number): unknown => {
   if (depth > 32 || value === null || typeof value !== "object") return value;

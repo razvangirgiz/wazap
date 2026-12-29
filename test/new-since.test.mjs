@@ -320,6 +320,9 @@ test("the content hash pins what it leaves out: each of those fields can change 
     firstScanSidecar: [bytes(1), bytes(2)],
     firstScanLength: [1, 2],
   };
+  // What is left of a context with only mediaDomainInfo when this Baileys does not know the field.
+  assert.notDeepEqual(encode(image({ contextInfo: {} })), encode(image()));
+  assert.equal(hash(image({ contextInfo: {} })), hash(image()), "an empty context adds no content");
   // rc14 carries the domain on the image. In 7.3.1 it moved into contextInfo with the media key.
   if ("mediaKeyDomain" in proto.Message.ImageMessage.prototype) {
     variants.mediaKeyDomain = [1, 2];
