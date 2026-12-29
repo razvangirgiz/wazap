@@ -37,6 +37,7 @@ const VOLATILE = new Set([
   "firstScanSidecar",
   "firstScanLength",
   "mediaKeyDomain",
+  "mediaDomainInfo",
 ]);
 
 /** Envelopes the message view looks through (unwrapEnvelopes in messages.ts): the inner message is the content. */
@@ -54,12 +55,17 @@ const unwrapped = (message: Node | null): Node | null => {
   return current;
 };
 
+// A refreshed media key can add contextInfo to a message that had none.
+// Keep any other context, including quotes and mentions.
+const onlyMediaDomain = (value: unknown): boolean =>
+  value !== null && typeof value === "object" && "mediaDomainInfo" in value && Object.keys(value).length === 1;
+
 const stable = (value: unknown, depth: number): unknown => {
   if (depth > 32 || value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((item) => stable(item, depth + 1));
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>)
-      .filter(([key]) => !VOLATILE.has(key))
+      .filter(([key, child]) => !VOLATILE.has(key) && !(key === "contextInfo" && onlyMediaDomain(child)))
       .map(([key, child]) => [key, stable(child, depth + 1)])
   );
 };
