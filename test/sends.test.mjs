@@ -303,7 +303,8 @@ test("an audio draft with a caption shows no caption, and its receipt names none
     assert.doesNotMatch(view.preview, /Ascultă/, "the preview the user approves shows no words that will not go");
     const receipt = await svc.confirm(view.draft_id, OWNER);
     const { message } = sent.at(-1);
-    assert.equal(message.audioMessage.caption, undefined);
+    // AudioMessage has no caption field in rc14 and defaults it to null in 7.3.1.
+    assert.equal(message.audioMessage.caption ?? null, null, "no caption went out");
     assert.equal(receipt.text, "[audio/ogg]", "the receipt does not report words WhatsApp never got");
   }
 });
