@@ -10,6 +10,17 @@ const unquoted = (query: string) =>
     .replace(/[-‐‑’']/gu, " ")
     .replace(/\s+/gu, " ");
 
+export function asksForOutcome(query: string) {
+  return /\b(?:cum (?:(?:a|au|am|ati) ramas|ramane)|pana la urma|ce (?:s a|am|ati|au) (?:intamplat|decis|hotarat|stabilit|rezolvat)|cum s au? terminat|s au? rezolvat|deznodamant|what happened|how did .+ (?:end|turn out)|what (?:was|did .+) decided?|in the end)\b/u.test(
+    unquoted(query)
+  );
+}
+
+/** A word that asks how something ended, never what it was about: a message that only holds one is no lead. */
+export function outcomeWord(word: string) {
+  return /^(?:ramas|ramane|pana|urma|intamplat|rezolvat|decis|hotarat|stabilit|terminat|deznodamant|happened|decided?|end(?:ed)?|turn(?:ed)?|out)$/u.test(word);
+}
+
 export function asksForReply(query: string) {
   return /\b(?:raspun\w*|replica|ce (?:mi a|i am|a|am) (?:mai )?(?:spus|zis|scris)|cum (?:a|am) reactionat|reply|replied|respond\w*|answer\w*|what did .+ say)\b/u.test(
     unquoted(query)
