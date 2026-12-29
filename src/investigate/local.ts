@@ -252,7 +252,7 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
     // Never combine results from a replaced archive, even if each reader
     // internally completed its own consistent snapshot.
     await assertArchive();
-    if (!seq && !context_for) return result;
+    if (!seq && !context_for && !outcome) return result;
     return {
       ...result,
       memory: seq?.details(
@@ -262,11 +262,15 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
         cursor ? "manual" : preview ? "preview" : "automatic"
       ) ?? {
         indexed: false,
-        anchor_found: false,
+        ...(context_for ? { anchor_found: false } : {}),
         hints: [],
         context: [],
         sources: [],
-        guidance: "Context unavailable for this search.",
+        guidance:
+          "Context unavailable for this search." +
+          (outcome
+            ? " outcome needs local memory and a plain question, without person, include_groups or an exact query: nothing after the matches was checked, so leave the outcome open."
+            : ""),
       },
     };
   } finally {

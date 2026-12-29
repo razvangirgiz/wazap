@@ -1,4 +1,4 @@
-import { asksForOutcome, asksForReply, sender } from "./turns.js";
+import { asksForOutcome, asksForReply, outcomeWord, sender } from "./turns.js";
 import { clues, conceptGroups } from "./plan.js";
 import { answerIntent } from "./follow-up.js";
 import { foldText } from "../db/fold.js";
@@ -316,9 +316,7 @@ export class Sequences {
     if (this.outcome && (anchor || preview)) {
       // Count a topic once per verified hit, including its known forms.
       // An automatic anchor still needs a literal clue from the question.
-      const topics = conceptGroups(this.query).filter(
-        ([word]) => !/^(?:ramas|pana|urma|intamplat|rezolvat|decis|stabilit|terminat|happened|end)$/u.test(word)
-      );
+      const topics = conceptGroups(this.query).filter(([word]) => !outcomeWord(word));
       const matches = new Map<number, string[]>();
       const frequency = new Map<string, number>();
       for (const { index } of anchor ? targets : hints) {

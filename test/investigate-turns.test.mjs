@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Sequences } from "../dist/investigate/sequence.js";
 import { investigate } from "../dist/investigate/engine.js";
 import { display } from "../dist/investigate/display.js";
+import { asksForOutcome } from "../dist/investigate/turns.js";
 
 const start = Date.parse("2026-03-28T21:40:00Z");
 function row(id, minutes, from_me, text, props = {}) {
@@ -304,4 +305,34 @@ test("overlapping outcome windows use only spare places, keeping the original ci
   ], "Cum a rămas cu factura pentru pachet?");
   const d = s.details([x, y], undefined, [0, 1], "automatic");
   assert.deepEqual(d.context.map((it) => [it.index, it.message_id]), [[0, "first"], [0, "shared"], [1, "decision"]]);
+});
+
+test("common ways to ask how something ended are recognised, ordinary and quoted ones are not", () => {
+  for (const q of [
+    "Cum a rămas cu factura?", "Cum rămâne cu factura?", "Ce s-a hotărât cu factura?", "Ce ați stabilit cu factura?", "S-a rezolvat cu factura?",
+    "Cum s-a terminat cu factura?", "What happened with the invoice?", "What was decided about the invoice?", "What did we decide about the invoice?",
+    "How did it turn out with the invoice?", "Did they pay the invoice in the end?",
+  ])
+    assert.equal(asksForOutcome(q), true, q);
+  for (const q of ["Unde e factura?", "Când s-a terminat contractul?", "Where is the invoice?", "Cine a scris „cum a rămas”?", "Cât a rămas de plată?"])
+    assert.equal(asksForOutcome(q), false, q);
+});
+
+test("a word that asks for the outcome never makes an unrelated chat a lead", () => {
+  for (const [query, word] of [
+    ["What was decided about the invoice?", "decided"],
+    ["Ce s-a hotărât cu factura?", "hotărât"],
+    ["Cum rămâne cu factura?", "rămâne"],
+    ["How did it turn out with the invoice?", "turn"],
+  ]) {
+    const x = row("topic", 0, true, "Invoice / factura");
+    const y = row("later", 61, false, "Paid");
+    const z = row("other", 120, true, "Vacation: " + word, { chat_id: "234@lid" });
+    const unrelated = row("unrelated", 190, false, "Beach it is", { chat_id: z.chat_id });
+    for (const outcome of [undefined, true]) {
+      const s = new Sequences(query, undefined, undefined, outcome);
+      s.extend("whatsapp", { messages: [] }, [x, y, z, unrelated], [["invoice", "factura"], [word]]);
+      assert.deepEqual(s.details([x, z], undefined, [0, 1], "automatic").context.map((it) => it.message_id), ["later"], query);
+    }
+  }
 });

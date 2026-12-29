@@ -246,6 +246,21 @@ test("links are bound to an exact local archive and account before lookup", asyn
   assert.equal((await local({ query: "test" })).partial, true);
 });
 
+test("an outcome that cannot be checked is said, not dropped", async (t) => {
+  const { dir } = scratch(t);
+  const env = process.env;
+  t.after(() => {
+    process.env = env;
+  });
+  process.env = { WAZAP_DATA_DIR: dir };
+  const asked = await local({ query: "factura", person: "Ana", outcome: true });
+  assert.equal(asked.memory.indexed, false);
+  assert.deepEqual(asked.memory.context, []);
+  assert.match(asked.memory.guidance, /nothing after the matches was checked/);
+  assert.ok(!("anchor_found" in asked.memory));
+  for (const outcome of [undefined, false]) assert.ok(!("memory" in (await local({ query: "Cum a rămas cu factura?", person: "Ana", outcome }))));
+});
+
 test("direct archive uses an explicitly read-only child, fails closed on incompatible options or symlinks", (t) => {
   const { dir, vars } = scratch(t);
   const db = join(dir, "live.db");
