@@ -60,8 +60,13 @@ test("cached keys are written through to their files, and read from memory after
     { record: "one" },
     "the second read came from memory, not the file"
   );
+  await cached.keys.set({ session: { "40700000002.0": { record: "two" } } });
+  assert.ok(existsSync(file));
   await cached.keys.set({ session: { "40700000002.0": null } });
-  assert.equal((await cached.keys.get("session", ["40700000002.0"]))["40700000002.0"], null, "a deleted key reads as deleted");
+  assert.ok(!existsSync(file), "the delete reached the file");
+  // rc14 returns the deletion marker, newer Baileys omits the id.
+  const deleted = (await cached.keys.get("session", ["40700000002.0"]))["40700000002.0"];
+  assert.equal(deleted ?? null, null, "a deleted key reads as deleted");
 });
 
 test("a write that fails leaves nothing in the cache the files do not hold", async () => {
